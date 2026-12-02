@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      quiet_setup:
+        description: 'Make the EXE a silent installer for the service MSI'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: rdgen-windows-hosted
@@ -73,6 +78,7 @@ jobs:
       source_run: ${{ inputs.zip_url }}
       app_name: ${{ inputs.app_version }}
       live_probe: ${{ inputs.version == 'probe-inventory' }}
+      quiet_setup: ${{ inputs.quiet_setup }}
     secrets: inherit
 
   setup:
@@ -170,6 +176,9 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/windows_inventory.py -Destination "$env:RUNNER_TEMP/rdgen-windows-inventory.py"
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
+          if ('${{ inputs.quiet_setup }}' -eq 'true') {
+            Copy-Item -LiteralPath ./.github/patches/quiet_setup.cpp -Destination "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp"
+          }
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
@@ -780,24 +789,31 @@ jobs:
         run: |
           echo -n "${{ env.custom }}" | cat > ./rustdesk/custom_.txt
 
-      - name: Build self-extracted executable
+      - name: Prepare Windows package files
         shell: bash
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
-          mv "./rustdesk/rustdesk.exe" "./rustdesk/${{ env.appname }}.exe" || echo "rustdesk.exe"
+          if [ "$appname" != rustdesk ]; then
+            mv ./rustdesk/rustdesk.exe "./rustdesk/$appname.exe"
+          fi
+          mkdir -p ./SignOutput
+
+      - name: Build self-extracted executable
+        shell: bash
+        if: env.UPLOAD_ARTIFACT == 'true' && !inputs.quiet_setup
+        run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
           python -m pip install -r requirements.txt
           python ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/${{ env.appname }}.exe"
           popd
-          mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk.exe"
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v3
 
       - name: Build Windows service installer
-        continue-on-error: ${{ env.rdgen_update_base == '' }}
+        continue-on-error: ${{ env.rdgen_update_base == '' && !inputs.quiet_setup }}
         if: env.UPLOAD_ARTIFACT == 'true'
         shell: pwsh
         env:
@@ -814,6 +830,9 @@ jobs:
             if ($settings.'app-name') {
               $msiAppName = $settings.'app-name'
             }
+          }
+          if ('${{ inputs.quiet_setup }}' -eq 'true' -and $connectionType -eq 'outgoing') {
+            throw 'Quiet service setup requires an incoming-capable client'
           }
 
           # RustDesk registers its service dispatcher under the runtime app name.
@@ -851,6 +870,36 @@ jobs:
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           Copy-Item -LiteralPath ./Package/bin/x64/Release/en-us/Package.msi -Destination ../../SignOutput/rustdesk.msi
           Pop-Location
+
+      - name: Build quiet Windows setup executable
+        if: env.UPLOAD_ARTIFACT == 'true' && inputs.quiet_setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = (Resolve-Path ./SignOutput).Path
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rdgen-quiet-setup')
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp" -Destination "$stage/setup.cpp"
+          Copy-Item -LiteralPath "$output/rustdesk.msi" -Destination "$stage/client.msi"
+          Copy-Item -LiteralPath ./res/icon.ico -Destination "$stage/setup.ico"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $toolchain = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+          if (!$toolchain -or !(Test-Path -LiteralPath $toolchain)) { throw 'MSVC x64 build tools were not found' }
+          $env:RDGEN_SETUP_VCVARS = $toolchain
+          Push-Location -LiteralPath $stage.FullName
+          try {
+            '101 RCDATA "client.msi"', '102 ICON "setup.ico"' | Set-Content setup.rc -Encoding ascii
+            @'
+          @echo off
+          call "%RDGEN_SETUP_VCVARS%" || exit /b 1
+          rc.exe /nologo /fo setup.res setup.rc || exit /b 1
+          cl.exe /nologo /O2 /W4 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE setup.cpp setup.res /Fe:setup.exe /link /SUBSYSTEM:WINDOWS /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" msi.lib shell32.lib ole32.lib uuid.lib advapi32.lib user32.lib
+          '@ | Set-Content build.cmd -Encoding ascii
+            & $env:ComSpec /d /c build.cmd
+            if ($LASTEXITCODE -ne 0) { throw "Setup compilation failed ($LASTEXITCODE)" }
+            Copy-Item -LiteralPath setup.exe -Destination "$output/rustdesk.exe"
+          } finally {
+            Pop-Location
+          }
 
       - name: zip exe and msi
         continue-on-error: true

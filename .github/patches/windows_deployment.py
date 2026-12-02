@@ -15,6 +15,24 @@ def replace_once(text, old, new, description):
 
 def prepare_msi(root):
     package = root / "res/msi/Package"
+    package_file = package / 'Package.wxs'
+    source = package_file.read_text(encoding='utf-8')
+    guard = 'APP_WINDOWS_INSTALLER=&quot;#0&quot; OR APP_WINDOWS_INSTALLER32=&quot;#0&quot;'
+    if source.count(guard) != 2:
+        raise ValueError("RustDesk's MSI legacy installer checks have changed.")
+    source = source.replace(guard,
+        '(APP_WINDOWS_INSTALLER=&quot;#0&quot; AND RDGEN_LEGACY_MIGRATION&lt;&gt;&quot;1&quot;) OR APP_WINDOWS_INSTALLER32=&quot;#0&quot;')
+    source = replace_once(source, '<CustomAction Id="BlockSelfInstalledApp"',
+        '<Property Id="RDGEN_LEGACY_MIGRATION" Secure="yes" />\n\t\t<CustomAction Id="BlockSelfInstalledApp"',
+        'MSI legacy installer action')
+    package_file.write_text(source, encoding='utf-8')
+
+    registry = package / 'Components/Regs.wxs'
+    source = registry.read_text(encoding='utf-8')
+    source = replace_once(source, 'Condition="APP_WINDOWS_INSTALLER=&quot;#1&quot;"',
+        'Condition="APP_WINDOWS_INSTALLER=&quot;#1&quot; OR (APP_WINDOWS_INSTALLER=&quot;#0&quot; AND RDGEN_LEGACY_MIGRATION=&quot;1&quot;)"',
+        'MSI legacy uninstall registration removal')
+    registry.write_text(source, encoding='utf-8')
     # AnotherApp is a regular dialog, so error-dialog result ErrorAbort is
     # invalid and produces MSI error 2866 when the user clicks Cancel.
     conflict_dialog = package / 'UI/AnotherApp.wxs'

@@ -6,6 +6,18 @@ use hbb_common::{base64::{engine::general_purpose::STANDARD, Engine as _},
 use serde_json::{json, Value};
 use std::{os::windows::fs::MetadataExt, path::{Component, Path}, time::Duration};
 use tokio::{process::Command, time::{sleep, timeout}};
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::FILETIME,
+        Storage::FileSystem::GetDiskFreeSpaceExW,
+        System::{
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::GetSystemTimes,
+        },
+    },
+};
+use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
 
 const CONSOLE_ORIGIN: &str = __RDGEN_CONSOLE_ORIGIN__;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -37,7 +49,78 @@ fn is_local_drive(root: &str) -> bool {
 const SERVICES: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); @(Get-Service | Select-Object -First 500 @{n='name';e={$_.Name}},@{n='display_name';e={$_.DisplayName}},@{n='status';e={$_.Status.ToString().ToLowerInvariant()}},@{n='start_type';e={$_.StartType.ToString()}}) | ConvertTo-Json -Compress -Depth 4"#;
 const PROCESSES: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 } | Sort-Object PercentProcessorTime -Descending | Select-Object -First 300 @{n='pid';e={$_.IDProcess}},@{n='name';e={$_.Name}},@{n='user';e={'-'}},@{n='cpu';e={$_.PercentProcessorTime}},@{n='memory_mb';e={[math]::Round($_.WorkingSetPrivate/1MB,1)}}) | ConvertTo-Json -Compress -Depth 4"#;
 const EVENTS: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); @(Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 100 | Select-Object @{n='time';e={$_.TimeCreated.ToString('s')}},@{n='source';e={$_.ProviderName}},@{n='level';e={if ($_.Level -le 2) {'error'} elseif ($_.Level -eq 3) {'warning'} else {'info'}}},@{n='message';e={ if ($_.Message -and $_.Message.Length -gt 2048) {$_.Message.Substring(0,2048)} else {$_.Message} }}) | ConvertTo-Json -Compress -Depth 4"#;
-const SNAPSHOT: &str = r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $os=Get-CimInstance Win32_OperatingSystem; $cs=Get-CimInstance Win32_ComputerSystem; $cpu=Get-CimInstance Win32_Processor | Select-Object -First 1; $disk=Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DeviceID -eq $os.SystemDrive } | Select-Object -First 1; $mem=0; $diskUsed=0; if ($os.TotalVisibleMemorySize -gt 0) {$mem=[math]::Round(100*(1-$os.FreePhysicalMemory/$os.TotalVisibleMemorySize),1)}; if ($disk.Size -gt 0) {$diskUsed=[math]::Round(100*(1-$disk.FreeSpace/$disk.Size),1)}; @{sysinfo=@{hostname=$env:COMPUTERNAME;username=$cs.UserName;platform='Windows';version=$os.Version;os_full=$os.Caption;cpu_name=$cpu.Name;cpu_cores=$cs.NumberOfLogicalProcessors;cpu_freq_ghz=[math]::Round($cpu.MaxClockSpeed/1000,2);memory_gb=[math]::Round($os.TotalVisibleMemorySize/1MB,2)};metrics=@{cpu_usage=$cpu.LoadPercentage;memory_usage=$mem;disk_usage=$diskUsed}} | ConvertTo-Json -Compress -Depth 5"#;
+// These measurements avoid WMI and return the available fields independently.
+fn system_times() -> windows::core::Result<(u64, u64, u64)> {
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user))?; }
+    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Ok((ticks(idle), ticks(kernel), ticks(user)))
+}
+
+async fn inventory_snapshot() -> Value {
+    let registry = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let cpu = registry.open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").ok();
+    let os = registry.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok();
+    let cpu_name = cpu.as_ref().and_then(|key| key.get_value::<String, _>("ProcessorNameString").ok());
+    let cpu_mhz = cpu.as_ref().and_then(|key| key.get_value::<u32, _>("~MHz").ok());
+    let os_name = os.as_ref().and_then(|key| key.get_value::<String, _>("ProductName").ok());
+    let os_version = os.as_ref().and_then(|key| {
+        let build: String = key.get_value("CurrentBuildNumber").ok()?;
+        let major: u32 = key.get_value("CurrentMajorVersionNumber").ok()?;
+        let minor: u32 = key.get_value("CurrentMinorVersionNumber").ok()?;
+        Some(format!("{major}.{minor}.{build}"))
+    });
+
+    let mut info = json!({
+        "hostname": std::env::var("COMPUTERNAME").unwrap_or_default(),
+        "platform": "Windows",
+        "os_full": os_name,
+        "version": os_version,
+        "cpu_name": cpu_name.map(|name| name.trim().to_owned()),
+        "cpu_cores": std::thread::available_parallelism().ok().map(|count| count.get()),
+        "cpu_freq_ghz": cpu_mhz.map(|mhz| f64::from(mhz) / 1000.0),
+    });
+    let interfaces = default_net::get_interfaces();
+    let mut addresses: Vec<_> = interfaces.iter().flat_map(|interface| &interface.ipv4)
+        .map(|network| network.addr)
+        .filter(|address| !address.is_loopback() && !address.is_unspecified() && !address.is_link_local())
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    if !addresses.is_empty() {
+        info["lan_ips"] = json!(addresses.into_iter().take(16).map(|ip| ip.to_string()).collect::<Vec<_>>());
+    }
+    let mut metrics = json!({});
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
+        info["memory_gb"] = json!((memory.ullTotalPhys as f64 / 1_073_741_824.0 * 100.0).round() / 100.0);
+        metrics["memory_usage"] = json!(memory.dwMemoryLoad);
+    }
+    if let Ok(drive) = std::env::var("SystemDrive") {
+        let root: Vec<u16> = format!("{drive}\\").encode_utf16().chain(std::iter::once(0)).collect();
+        let (mut total, mut free) = (0, 0);
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free)) }.is_ok()
+            && total != 0
+        {
+            metrics["disk_usage"] = json!(100.0 * total.saturating_sub(free) as f64 / total as f64);
+        }
+    }
+    if let Ok((idle, kernel, user)) = system_times() {
+        sleep(Duration::from_millis(250)).await;
+        if let Ok((next_idle, next_kernel, next_user)) = system_times() {
+            // Windows includes idle time in the kernel counter.
+            let total = next_kernel.saturating_sub(kernel) + next_user.saturating_sub(user);
+            if total != 0 {
+                let busy = total.saturating_sub(next_idle.saturating_sub(idle));
+                metrics["cpu_usage"] = json!(100.0 * busy as f64 / total as f64);
+            }
+        }
+    }
+    json!({ "sysinfo": info, "metrics": metrics })
+}
 
 async fn collect_value(script: &'static str) -> Result<Value, String> {
     let mut cmd = Command::new("powershell.exe");
@@ -115,7 +198,7 @@ async fn dispatch(kind: &str, payload: Value) -> Result<Value, String> {
         "services.list" => collect(SERVICES, "services").await,
         "processes.list" => collect(PROCESSES, "processes").await,
         "events.list" => collect(EVENTS, "events").await,
-        "inventory.snapshot" => collect_value(SNAPSHOT).await,
+        "inventory.snapshot" => Ok(inventory_snapshot().await),
         "files.browse" => tokio::task::spawn_blocking(move || browse_files(&payload)).await.map_err(|_| "collection_failed")?,
         _ => Err("unsupported_command".into()),
     }
