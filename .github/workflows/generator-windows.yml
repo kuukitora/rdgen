@@ -182,6 +182,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/windows_inventory.py -Destination "$env:RUNNER_TEMP/rdgen-windows-inventory.py"
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
+          Copy-Item -LiteralPath ./printer-adapter -Destination "$env:RUNNER_TEMP/rdgen-printer-adapter" -Recurse
           if ('${{ inputs.quiet_setup }}' -eq 'true') {
             Copy-Item -LiteralPath ./.github/patches/quiet_setup.cpp -Destination "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp"
             Copy-Item -LiteralPath ./.github/patches/build_quiet_setup.ps1 -Destination "$env:RUNNER_TEMP/build_quiet_setup.ps1"
@@ -646,23 +647,14 @@ jobs:
           cp ../res/icon.ico ./windows/runner/resources/app_icon.ico
           cd ..
 
-      - name: Checkout printer-adapter crate
-        uses: actions/checkout@v7
-        with:
-          repository: bryangerlach/rdgen
-          ref: master
-          path: ./temp-repo
-
-      - name: Move printer-adapter into place
+      - name: Restore RDGen printer-adapter crate
         shell: pwsh
         run: |
-          if (Test-Path "./temp-repo/printer-adapter") {
-            Move-Item -Path "./temp-repo/printer-adapter" -Destination "./printer-adapter" -Force
-            Remove-Item -Recurse -Force "./temp-repo"
-            Write-Host "Successfully placed printer-adapter into workspace."
-          } else {
-            Write-Host "Error: printer-adapter folder not found in repository."
+          $source = Join-Path $env:RUNNER_TEMP 'rdgen-printer-adapter'
+          if (!(Test-Path -LiteralPath (Join-Path $source 'Cargo.toml') -PathType Leaf)) {
+            throw 'The checked-in RDGen printer-adapter is missing'
           }
+          Copy-Item -LiteralPath $source -Destination ./printer-adapter -Recurse -ErrorAction Stop
 
       - name: Resolve Windows Flutter dependencies
         uses: nick-fields/retry@v4
