@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      repair_setup:
+        description: 'Rebuild only the quiet launcher when verifying a retained MSI'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: rdgen-windows-hosted
@@ -79,6 +84,7 @@ jobs:
       app_name: ${{ inputs.app_version }}
       live_probe: ${{ inputs.version == 'probe-inventory' }}
       quiet_setup: ${{ inputs.quiet_setup }}
+      repair_setup: ${{ inputs.repair_setup }}
     secrets: inherit
 
   setup:
@@ -178,6 +184,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
           if ('${{ inputs.quiet_setup }}' -eq 'true') {
             Copy-Item -LiteralPath ./.github/patches/quiet_setup.cpp -Destination "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp"
+            Copy-Item -LiteralPath ./.github/patches/build_quiet_setup.ps1 -Destination "$env:RUNNER_TEMP/build_quiet_setup.ps1"
           }
 
       - name: Checkout source code
@@ -875,31 +882,7 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true' && inputs.quiet_setup
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $output = (Resolve-Path ./SignOutput).Path
-          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rdgen-quiet-setup')
-          Copy-Item -LiteralPath "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp" -Destination "$stage/setup.cpp"
-          Copy-Item -LiteralPath "$output/rustdesk.msi" -Destination "$stage/client.msi"
-          Copy-Item -LiteralPath ./res/icon.ico -Destination "$stage/setup.ico"
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $toolchain = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
-          if (!$toolchain -or !(Test-Path -LiteralPath $toolchain)) { throw 'MSVC x64 build tools were not found' }
-          $env:RDGEN_SETUP_VCVARS = $toolchain
-          Push-Location -LiteralPath $stage.FullName
-          try {
-            '101 RCDATA "client.msi"', '102 ICON "setup.ico"' | Set-Content setup.rc -Encoding ascii
-            @'
-          @echo off
-          call "%RDGEN_SETUP_VCVARS%" || exit /b 1
-          rc.exe /nologo /fo setup.res setup.rc || exit /b 1
-          cl.exe /nologo /O2 /W4 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE setup.cpp setup.res /Fe:setup.exe /link /SUBSYSTEM:WINDOWS /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" msi.lib shell32.lib ole32.lib uuid.lib advapi32.lib user32.lib
-          '@ | Set-Content build.cmd -Encoding ascii
-            & $env:ComSpec /d /c build.cmd
-            if ($LASTEXITCODE -ne 0) { throw "Setup compilation failed ($LASTEXITCODE)" }
-            Copy-Item -LiteralPath setup.exe -Destination "$output/rustdesk.exe"
-          } finally {
-            Pop-Location
-          }
+          & "$env:RUNNER_TEMP/build_quiet_setup.ps1" -Source "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp" -Msi ./SignOutput/rustdesk.msi -Output ./SignOutput/rustdesk.exe -Icon ./res/icon.ico
 
       - name: zip exe and msi
         continue-on-error: true

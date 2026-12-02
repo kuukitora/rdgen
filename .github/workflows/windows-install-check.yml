@@ -16,6 +16,10 @@ on:
         required: false
         type: boolean
         default: false
+      repair_setup:
+        required: false
+        type: boolean
+        default: false
     secrets:
       ZIP_PASSWORD:
         required: true
@@ -37,6 +41,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
+      - if: inputs.quiet_setup && inputs.repair_setup
+        uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           name: rdgen-windows-encrypted
@@ -69,6 +75,20 @@ jobs:
                   (folder / 'setup.exe').write_bytes(archive.read(files[0]))
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Rebuild quiet launcher using the retained MSI
+        if: inputs.quiet_setup && inputs.repair_setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $original = (Resolve-Path ./candidate/setup.exe).Path
+          if ((Get-AuthenticodeSignature -FilePath $original).Status -ne 'NotSigned') {
+            throw 'A signed setup must be rebuilt and signed through the build workflow'
+          }
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($original)
+          $target = Join-Path $env:RUNNER_TEMP 'rdgen-setup.ico'
+          $stream = [IO.File]::Create($target)
+          try { $icon.Save($stream) } finally { $stream.Dispose(); $icon.Dispose() }
+          & ./.github/patches/build_quiet_setup.ps1 -Source ./.github/patches/quiet_setup.cpp -Msi ./candidate/candidate.msi -Output ./candidate/setup.exe -Icon $target
       - name: Install, restart service, reinstall and uninstall
         shell: pwsh
         env:
@@ -178,3 +198,22 @@ jobs:
           Install-Candidate
           $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "MSI second uninstall failed with exit code $($p.ExitCode)." }
+      - name: Retain tested quiet installer
+        if: inputs.quiet_setup && inputs.repair_setup
+        shell: python
+        env:
+          RDGEN_ARTIFACT_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          import os
+          import pyzipper
+
+          with pyzipper.AESZipFile("validated-setup.zip", "w", encryption=pyzipper.WZ_AES) as archive:
+              archive.setpassword(os.environ["RDGEN_ARTIFACT_PASSWORD"].encode())
+              archive.write("candidate/setup.exe", "setup.exe")
+      - if: inputs.quiet_setup && inputs.repair_setup
+        uses: actions/upload-artifact@v7
+        with:
+          name: rdgen-quiet-setup-validated
+          path: validated-setup.zip
+          if-no-files-found: error
+          retention-days: 3
