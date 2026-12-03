@@ -61,7 +61,7 @@ def patch_host(source):
         let bound = hbb_common::try_into_v4(rendezvous.local_addr());
         let private_ip = match bound.ip() {
             std::net::IpAddr::V4(ip) => ip.is_private(),
-            std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+            std::net::IpAddr::V6(ip) => (ip.segments()[0] & 0xfe00) == 0xfc00,
         };
         if !private_ip {
             bail!("WS rendezvous did not use a private LAN interface");
