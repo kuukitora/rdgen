@@ -134,6 +134,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/windows_inventory.py -Destination "$env:RUNNER_TEMP/rdgen-windows-inventory.py"
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
+          Copy-Item -LiteralPath ./.github/patches/windows_ws_lan.py -Destination "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py"
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
@@ -158,11 +159,6 @@ jobs:
           sed -i '/name = "rustdesk"/ {n; s/version = ".*"/version = "${{ inputs.app_version }}"/}' ./Cargo.lock
           grep -Fx 'version = "${{ inputs.app_version }}"' ./Cargo.toml
 
-      - name: Configure RDGen signed Windows updates
-        if: env.rdgen_update_base != ''
-        shell: pwsh
-        run: python "$env:RUNNER_TEMP/rdgen-windows-deployment.py" update --feed "$env:rdgen_update_base" --public-key "$env:rdgen_update_key"
-
       - name: Embed BetterDesk inventory into Windows service
         if: env.inventoryConsole != ''
         shell: pwsh
@@ -172,6 +168,16 @@ jobs:
         if: env.VERSION == '1.5.3'
         shell: pwsh
         run: python "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py" --root .
+
+      - name: Prefer LAN TCP on BetterDesk WebSocket connections
+        if: env.VERSION == '1.5.3'
+        shell: pwsh
+        run: python "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py" --root .
+
+      - name: Configure RDGen signed Windows updates
+        if: env.rdgen_update_base != ''
+        shell: pwsh
+        run: python "$env:RUNNER_TEMP/rdgen-windows-deployment.py" update --feed "$env:rdgen_update_base" --public-key "$env:rdgen_update_key"
 
       - name: Apply allow_custom_update patch
         continue-on-error: true

@@ -191,11 +191,214 @@ def patch_updates(root, feed, public_key):
                               "is_msi_installed()?", "installed MSI update format")
         path.write_text(source, encoding="utf-8")
 
+    patch_update_schedule(root)
+
+
+def patch_update_schedule(root):
     updater = root / "src/updater.rs"
     source = updater.read_text(encoding="utf-8")
-    source = replace_once(source, "    do_check_software_update()?;",
-                          "    if !update_msi { return Ok(()); }\n    do_check_software_update()?;",
-                          "installed MSI update guard")
+    source = replace_once(
+        source,
+        "mpsc::{channel, Receiver, Sender},",
+        "mpsc::{channel, Receiver, RecvTimeoutError, Sender},",
+        "update scheduler channel",
+    )
+    source = replace_once(
+        source,
+        """/// Initial wait after startup before the first update check (30 seconds).
+pub const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(30);
+
+/// One full day — default interval between update checks.
+pub const DUR_ONE_DAY: Duration = Duration::from_secs(60 * 60 * 24);
+
+/// Minimum interval between consecutive update checks (10 minutes).
+pub const MIN_INTERVAL: Duration = Duration::from_secs(60 * 10);
+
+/// Retry interval when an update check fails or a session is active (30 minutes).
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 30);""",
+        """pub const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(2 * 60);
+const POLL_INTERVAL: Duration = Duration::from_secs(90 * 60);
+pub const MIN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(20 * 60);
+#[cfg(target_os = "macos")]
+const DUR_ONE_DAY: Duration = Duration::from_secs(24 * 60 * 60);""",
+        "update scheduler intervals",
+    )
+    source = replace_once(
+        source,
+        """pub fn update_controlling_session_count(count: usize) {
+    CONTROLLING_SESSION_COUNT.store(count, Ordering::SeqCst);
+}""",
+        """#[cfg(target_os = "windows")]
+static SESSION_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "windows")]
+pub(crate) fn notify_update_session_started() {
+    SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn update_controlling_session_count(count: usize) {
+    CONTROLLING_SESSION_COUNT.store(count, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    if count > 0 {
+        notify_update_session_started();
+    }
+}""",
+        "outgoing update session tracking",
+    )
+    start = source.index("fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {")
+    end = source.index("\n#[cfg(target_os = \"windows\")]\nfn verified_update_path(", start)
+    source = source[:start] + """fn next_update_check_time(interval: Duration) -> String {
+    (chrono::Local::now() + chrono::Duration::seconds(interval.as_secs() as i64))
+        .to_rfc3339()
+}
+
+fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
+    let mut deadline = Instant::now() + INITIAL_CHECK_DELAY;
+    let mut scheduled_reason = "startup";
+    let mut last_check: Option<Instant> = None;
+    log::info!("Windows update trigger=startup result=scheduled next={}",
+        next_update_check_time(INITIAL_CHECK_DELAY));
+
+    loop {
+        let (reason, manually) = match rx_msg.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(UpdateMsg::Exit) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => (scheduled_reason, false),
+            Ok(UpdateMsg::CheckUpdate) => {
+                let delay = last_check.map_or_else(
+                    || deadline.saturating_duration_since(Instant::now()),
+                    |checked_at| MIN_INTERVAL.saturating_sub(checked_at.elapsed()),
+                );
+                if !delay.is_zero() {
+                    log::info!("Windows update trigger=manual result=minimum delay next={}",
+                        next_update_check_time(deadline.saturating_duration_since(Instant::now())));
+                    continue;
+                }
+                ("manual", true)
+            }
+        };
+        last_check = Some(Instant::now());
+        let result = if has_no_active_conns() {
+            check_update(manually)
+        } else {
+            Err(hbb_common::anyhow::anyhow!("active incoming or outgoing session"))
+        };
+        let (interval, next_reason) = if result.is_ok() {
+            (POLL_INTERVAL, "poll")
+        } else {
+            (RETRY_INTERVAL, "retry")
+        };
+        deadline = Instant::now() + interval;
+        scheduled_reason = next_reason;
+        let next = next_update_check_time(interval);
+        match result {
+            Ok(outcome) => log::info!("Windows update trigger={} result={} next={}", reason, outcome, next),
+            Err(err) => log::warn!("Windows update trigger={} result={} next={}", reason, err, next),
+        }
+    }
+}
+
+fn check_update(manually: bool) -> ResultType<&'static str> {
+    if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {
+        return Ok("disabled");
+    }
+    #[cfg(not(target_os = "windows"))]
+    return Ok("unsupported");
+    #[cfg(target_os = "windows")]
+    {
+        if !crate::platform::is_msi_installed()? {
+            return Ok("no MSI installation");
+        }
+        do_check_software_update()?;
+        let update_url = crate::common::SOFTWARE_UPDATE_URL.lock().unwrap().clone();
+        if update_url.is_empty() {
+            return Ok("up to date");
+        }
+        let query = current_update_artifact_query(true);
+        let artifact = verified_update_artifact_from_release_page_url(&update_url, &query)?;
+        let download_url = artifact.url.as_str();
+        let Some(file_path) = get_update_download_file_from_url(download_url) else {
+            bail!("Failed to get the file path from the URL: {}", download_url);
+        };
+        log::info!("Windows update downloading version {}", artifact.version);
+        let session_generation = SESSION_GENERATION.load(Ordering::SeqCst);
+        if !has_no_active_conns() {
+            bail!("session started before download; installation deferred");
+        }
+        ensure_verified_update_artifact(download_url, &file_path, artifact.size, &artifact.sha256)?;
+        if !can_install_update(session_generation) {
+            bail!("session started during download; installation deferred");
+        }
+        update_new_version(&file_path, &artifact.sha256, session_generation)?;
+        Ok("MSI installed")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn can_install_update(session_generation: usize) -> bool {
+    has_no_active_conns() && SESSION_GENERATION.load(Ordering::SeqCst) == session_generation
+}
+""" + source[end:]
+    source = replace_once(
+        source, '#[cfg(target_os = "windows")]\nuse std::path::PathBuf;\n\n', '',
+        "Windows updater path import",
+    )
+    start = source.index('#[cfg(target_os = "windows")]\nfn update_new_version(')
+    end = source.index("\n/// Queries all active connections", start)
+    source = source[:start] + """#[cfg(target_os = "windows")]
+fn update_new_version(
+    file_path: &Path,
+    expected_sha256: &str,
+    session_generation: usize,
+) -> ResultType<()> {
+    let Some(path) = file_path.to_str() else {
+        bail!("Invalid MSI path: {}", file_path.display());
+    };
+    let Some((update_file, update_path)) =
+        verified_update_path(path, expected_sha256, "msi", file_path)
+    else {
+        bail!("MSI verification failed");
+    };
+    if !can_install_update(session_generation) {
+        update_file.cleanup();
+        bail!("session started during MSI preparation; installation deferred");
+    }
+    let result = crate::platform::update_me_msi(&update_path, expected_sha256, true);
+    update_file.cleanup();
+    if let Err(err) = result {
+        remove_update_file(file_path);
+        bail!("MSI installation failed: {}", err);
+    }
+    Ok(())
+}
+""" + source[end:]
+    server_connection = root / "src/server/connection.rs"
+    connection_source = replace_once(
+        server_connection.read_text(encoding="utf-8"),
+        "            ALIVE_CONNS.lock().unwrap().push(id);",
+        """            let mut alive = ALIVE_CONNS.lock().unwrap();
+            alive.push(id);
+            #[cfg(target_os = "windows")]
+            crate::updater::notify_update_session_started();""",
+        "incoming update session tracking",
+    )
+    server_connection.write_text(connection_source, encoding="utf-8")
+
+    mediator = root / "src/rendezvous_mediator.rs"
+    startup = """        #[cfg(target_os = "windows")]
+        if crate::platform::is_installed() && crate::is_server() {
+            crate::updater::start_auto_update();
+        }
+"""
+    mediator_source = replace_once(mediator.read_text(encoding="utf-8"), startup, "",
+                                   "Windows update scheduler startup")
+    mediator_source = replace_once(
+        mediator_source,
+        "        if config::is_outgoing_only() {",
+        startup + "        if config::is_outgoing_only() {",
+        "outgoing-only rendezvous startup",
+    )
+    mediator.write_text(mediator_source, encoding="utf-8")
     updater.write_text(source, encoding="utf-8")
 
 
