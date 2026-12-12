@@ -1,0 +1,262 @@
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1013,6 +1013,26 @@
+ #[inline]
+ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
+     hbb_common::socket_client::increase_port(host, offset)
++}
++
++pub(crate) const ARCADE_RELAY: &str = "speedtest-rd.kura.fun:21117";
++
++pub(crate) fn relay_wss_enabled() -> bool {
++    Config::get_option("relay-wss") == "Y"
++        && Config::get_option("relay-server") == ARCADE_RELAY
++        && Config::get_option("websocket-port") == "8443"
++        && !use_ws()
++}
++
++// Only called at the final dial site. Keep the native name for signaling,
++// including the host's offered-relay and UUID checks.
++pub(crate) fn relay_dial_target(endpoint: String) -> String {
++    if endpoint == ARCADE_RELAY && relay_wss_enabled() {
++        log::info!("Using WSS relay via speedtest-rd.kura.fun:8443/ws/relay");
++        "wss://speedtest-rd.kura.fun:8443/ws/relay".to_owned()
++    } else {
++        endpoint
++    }
+ }
+ 
+ /// A relay uuid arrives from the network and is sent on to the relay address, so bound what it
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -349,6 +349,29 @@
+ static UNEXPECTED_ICE_LOG: LogThrottle = LogThrottle::new(ICE_LOG_INTERVAL);
+ static PENDING_ICE_FULL_LOG: LogThrottle = LogThrottle::new(ICE_LOG_INTERVAL);
+ 
++// The offer/UDP and TCP requests run independently. Each drops its sender
++// on failure or cancellation. A fast rejection on one leg must not open a
++// relay while the other is still punching or securing its direct stream.
++struct DirectAttempt {
++    done: oneshot::Sender<()>,
++    other: oneshot::Receiver<()>,
++}
++
++impl DirectAttempt {
++    fn pair() -> (Option<Self>, Option<Self>) {
++        let (a, wait_a) = oneshot::channel();
++        let (b, wait_b) = oneshot::channel();
++        (Some(Self { done: a, other: wait_b }), Some(Self { done: b, other: wait_a }))
++    }
++
++    async fn before_relay(attempt: Option<Self>) {
++        if let Some(attempt) = attempt {
++            let _ = attempt.done.send(());
++            let _ = timeout(Client::relay_fallback_delay_ms(), attempt.other).await;
++        }
++    }
++}
++
+ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
+     // WebRTC trickle ICE retains the rendezvous socket as its signaling bridge. Only a request
+     // without an offer may close that socket and reuse its local address for TCP punching.
+@@ -540,7 +563,16 @@
+             None
+         };
+         let has_webrtc_offerer = webrtc_offerer.is_some();
++        let parallel = !interface.is_force_relay()
++            && (udp.0.is_some() || has_webrtc_offerer)
++            && tcp_punch_allowed();
++        let (preferred, tcp) = if parallel && crate::common::relay_wss_enabled() {
++            DirectAttempt::pair()
++        } else {
++            (None, None)
++        };
+         let fut = Self::_start_inner(
++            preferred,
+             peer.to_owned(),
+             key.to_owned(),
+             token.to_owned(),
+@@ -557,10 +589,7 @@
+         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
+         // punch is off — it would reach `connect()` with nothing to try and just open a second
+         // relay.
+-        if interface.is_force_relay()
+-            || (udp.0.is_none() && !has_webrtc_offerer)
+-            || !tcp_punch_allowed()
+-        {
++        if !parallel {
+             return fut.await;
+         }
+         let preferred_fut = fut.boxed();
+@@ -569,6 +598,7 @@
+         // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
+         // The preferred request retains its own socket for WebRTC signaling.
+         let fallback_fut = Self::_start_inner(
++            tcp,
+             peer.to_owned(),
+             key.to_owned(),
+             token.to_owned(),
+@@ -616,7 +646,9 @@
+         if Config::is_proxy() {
+             return false;
+         }
+-        if interface.is_policy_relay() && !WebRTCStream::has_turn_server() {
++        if interface.is_policy_relay()
++            && (crate::common::relay_wss_enabled() || !WebRTCStream::has_turn_server())
++        {
+             return false;
+         }
+         true
+@@ -795,6 +827,7 @@
+     }
+ 
+     async fn _start_inner(
++        mut attempt: Option<DirectAttempt>,
+         peer: String,
+         key: String,
+         token: String,
+@@ -934,7 +967,9 @@
+             .and_then(|g| g.stream())
+             .map(|stream| stream.local_endpoint().to_owned())
+             .unwrap_or_default();
+-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
++        let allow_tcp_punch = !(force_relay && crate::common::relay_wss_enabled())
++            && tcp_punch_allowed()
++            && request_allows_tcp_punch(&webrtc_sdp_offer);
+         // Every direct transport this round carries, not one of them: a round can carry several
+         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
+         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
+@@ -1186,6 +1221,13 @@
+                             }
+                             .boxed(),
+                         );
++                        // Constructing a future does not dial it. Keep the relay
++                        // out of select_ok until all direct candidates have failed.
++                        let deferred = if crate::common::relay_wss_enabled() {
++                            connect_futures.pop()
++                        } else {
++                            None
++                        };
+                         // Keep the adopted offerer in a guard that stays armed across the race AND
+                         // secure_connection, so cancellation of this future by the outer race (or a
+                         // secure-handshake failure) closes the pc instead of leaking it. It is
+@@ -1202,10 +1244,15 @@
+                                 // cancels a genuine direct attempt still in flight — the same
+                                 // inversion the preference window exists to prevent, one level up.
+                                 let relayed = raced.is_relayed().await.unwrap_or(true);
++                                if relayed && crate::common::relay_wss_enabled() {
++                                    bail!("Use the configured WSS fallback instead of TURN");
++                                }
+                                 Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                             }
+                             .boxed();
+-                            if interface.is_policy_relay() {
++                            if connect_futures.is_empty() {
++                                webrtc_fut.await
++                            } else if interface.is_policy_relay() {
+                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
+                                 // over the RustDesk relay. Take the first successful relay instead
+                                 // of delaying an already-ready result for the preference window.
+@@ -1225,9 +1272,18 @@
+                                 )
+                                 .await
+                             }
++                        } else if connect_futures.is_empty() {
++                            Err(anyhow!("No direct transport available"))
+                         } else {
+-                            // Run all connection attempts concurrently, take the first success.
+                             select_ok(connect_futures).await.map(|r| r.0)
++                        };
++                        let race_result = match (race_result, deferred) {
++                            (Err(_), Some(relay)) => {
++                                drop(webrtc_guard.take());
++                                DirectAttempt::before_relay(attempt.take()).await;
++                                relay.await
++                            }
++                            (result, _) => result,
+                         };
+                         if let Some(stop) = webrtc_bridge_stop {
+                             let _ = stop.send(());
+@@ -1257,6 +1313,7 @@
+                                     e
+                                 );
+                                 drop(webrtc_guard.take());
++                                DirectAttempt::before_relay(attempt.take()).await;
+                                 let mut relay_conn = Self::request_relay(
+                                     &peer,
+                                     relay_server_rr,
+@@ -1410,6 +1467,7 @@
+         Ok((
+             Self::connect(
+                 my_addr,
++                attempt,
+                 peer_addr,
+                 &peer,
+                 signed_id_pk,
+@@ -1439,6 +1497,7 @@
+     /// Connect to the peer.
+     async fn connect(
+         local_addr: SocketAddr,
++        mut attempt: Option<DirectAttempt>,
+         peer: SocketAddr,
+         peer_id: &str,
+         signed_id_pk: Vec<u8>,
+@@ -1555,6 +1614,9 @@
+                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
+                     // behind still-racing direct attempts rather than committed as P2P.
+                     let relayed = raced.is_relayed().await.unwrap_or(true);
++                    if relayed && crate::common::relay_wss_enabled() {
++                        bail!("Use the configured WSS fallback instead of TURN");
++                    }
+                     Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                 }
+                 .boxed()
+@@ -1592,6 +1654,7 @@
+         // preferred outcome, not a violation.
+         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+             if !relay_server.is_empty() {
++                DirectAttempt::before_relay(attempt.take()).await;
+                 let switch_code = interface.get_switch_code();
+                 conn = Self::request_relay(
+                     peer_id,
+@@ -1631,6 +1694,7 @@
+                 // Drop any WebRTC offerer before switching transports.
+                 log::warn!("Direct secure handshake failed ({}), falling back to relay", e);
+                 drop(webrtc_guard.take());
++                DirectAttempt::before_relay(attempt.take()).await;
+                 match Self::request_relay(
+                     peer_id,
+                     relay_server.to_owned(),
+@@ -1840,6 +1904,14 @@
+         conn_type: ConnType,
+         switch_code: &str,
+     ) -> ResultType<Stream> {
++        // A forced PunchHoleResponse can advertise the rendezvous server's
++        // default relay. Request our configured native relay so that both peers
++        // agree on the endpoint even before the host's first punch reply.
++        let relay_server = if crate::common::relay_wss_enabled() {
++            crate::common::ARCADE_RELAY.to_owned()
++        } else {
++            relay_server
++        };
+         let mut succeed = false;
+         let mut uuid = "".to_owned();
+         let mut ipv4 = true;
+@@ -1906,6 +1978,7 @@
+         crate::common::check_relay_uuid(&uuid)?;
+         // The proxy's address family does not constrain the relay target.
+         let relay_server = check_port(relay_server, RELAY_PORT);
++        let relay_server = crate::common::relay_dial_target(relay_server);
+         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+         let mut conn = connect_tcp(
+             ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -406,6 +406,7 @@
+ ) -> ResultType<()> {
+     // The proxy's address family does not constrain the relay target.
+     let relay_server = crate::check_port(relay_server, RELAY_PORT);
++    let relay_server = crate::common::relay_dial_target(relay_server);
+     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+     let mut stream = socket_client::connect_tcp(
+         socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),

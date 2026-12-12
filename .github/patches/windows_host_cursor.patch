@@ -1,0 +1,495 @@
+--- a/libs/base/protos/message.proto
++++ b/libs/base/protos/message.proto
+@@ -700,6 +700,7 @@
+   BoolOption disable_camera = 17;
+   BoolOption terminal_persistent = 18;
+   BoolOption show_my_cursor = 19;
++  BoolOption hide_host_cursor = 1001; // Arcade Connect, session only
+ }
+ 
+ message TestDelay {
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2874,6 +2874,7 @@
+ /// Login config handler for [`Client`].
+ #[derive(Default)]
+ pub struct LoginConfigHandler {
++    hide_host_cursor: bool,
+     id: String,
+     pub conn_type: ConnType,
+     pub is_terminal_admin: bool,
+@@ -3247,6 +3248,20 @@
+     // `toggle_option()` is only called in a session.
+     // Custom client advanced settings will not effect this function.
+     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
++        if name == "hide-host-cursor" {
++            self.hide_host_cursor = !self.hide_host_cursor;
++            let mut option = OptionMessage::new();
++            option.hide_host_cursor = if self.hide_host_cursor {
++                BoolOption::Yes.into()
++            } else {
++                BoolOption::No.into()
++            };
++            let mut misc = Misc::new();
++            misc.set_option(option);
++            let mut msg = Message::new();
++            msg.set_misc(misc);
++            return Some(msg);
++        }
+         let mut option = OptionMessage::default();
+         let mut config = self.load_config();
+         if name == "show-remote-cursor" {
+@@ -3522,6 +3537,9 @@
+     // `get_toggle_option()` is only called in a session.
+     // Custom client advanced settings will not effect this function.
+     pub fn get_toggle_option(&self, name: &str) -> bool {
++        if name == "hide-host-cursor" {
++            return self.hide_host_cursor;
++        }
+         if name == "show-remote-cursor" {
+             self.config.show_remote_cursor.v
+         } else if name == "lock-after-session-end" {
+@@ -3708,6 +3726,7 @@
+     /// * `username` - The name of the peer.
+     /// * `pi` - The peer info.
+     pub fn handle_peer_info(&mut self, pi: &PeerInfo) {
++        self.hide_host_cursor = false;
+         if !pi.version.is_empty() {
+             self.version = hbb_common::get_version_number(&pi.version);
+         }
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2272,6 +2272,14 @@
+                     Some(misc::Union::ChatMessage(c)) => {
+                         self.handler.new_message(c.text);
+                     }
++                    Some(misc::Union::Option(option)) => {
++                        use base::message_proto::option_message::BoolOption;
++                        if let Ok(value @ (BoolOption::Yes | BoolOption::No)) =
++                            option.hide_host_cursor.enum_value()
++                        {
++                            self.handler.lc.write().unwrap().hide_host_cursor = value == BoolOption::Yes;
++                        }
++                    }
+                     Some(misc::Union::PermissionInfo(p)) => {
+                         log::info!("Change permission {:?} -> {}", p.permission, p.enabled);
+                         // https://github.com/rustdesk/rustdesk/issues/3703#issuecomment-1474734754
+--- a/flutter/lib/common/widgets/toolbar.dart
++++ b/flutter/lib/common/widgets/toolbar.dart
+@@ -940,6 +940,19 @@
+   final pi = ffiModel.pi;
+   final sessionId = ffi.sessionId;
+ 
++  if (pi.platform == kPeerPlatformWindows &&
++      !ffiModel.viewOnly &&
++      ffiModel.permissions['keyboard'] != false) {
++    const option = 'hide-host-cursor';
++    v.add(TToggleMenu(
++        child: const Text('隐藏被控端鼠标'),
++        value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
++        onChanged: (value) async {
++          if (value == null) return;
++          await bind.sessionToggleOption(sessionId: sessionId, value: option);
++          ffi.canvasModel.activateLocalCursor();
++        }));
++  }
+   // show remote cursor
+   if (pi.platform != kPeerPlatformAndroid &&
+       !ffi.canvasModel.cursorEmbedded &&
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -3813,6 +3813,17 @@
+ 
+   /// Update the cursor position.
+   updateCursorPosition(Map<String, dynamic> evt, String id) async {
++    // A hidden host echoes our own movement. Keep the local arrow live and
++    // avoid treating the echo as a competing physical mouse taking control.
++    final session = parent.target?.sessionId;
++    if (isDesktop && session != null &&
++        bind.sessionGetToggleOptionSync(sessionId: session, arg: 'hide-host-cursor')) {
++      _x = double.parse(evt['x']);
++      _y = double.parse(evt['y']);
++      parent.target?.canvasModel.activateLocalCursor();
++      notifyListeners();
++      return;
++    }
+     if (!isConnIn2Secs()) {
+       gotMouseControl = false;
+       _lastPeerMouse = DateTime.now();
+--- a/libs/scrap/src/dxgi/mag.rs
++++ b/libs/scrap/src/dxgi/mag.rs
+@@ -110,8 +110,27 @@
+     ) -> BOOL,
+ >;
+ 
+-extern "C" {
++#[link(name = "Magnification")]
++extern "system" {
+     pub fn MagShowSystemCursor(fShowCursor: BOOL) -> BOOL;
++}
++
++// The worker keeps this alive on the same desktop/thread until restoration.
++pub struct CursorMagnifier {
++    _interface: MagInterface,
++}
++
++impl CursorMagnifier {
++    pub fn new() -> Result<Self> {
++        Ok(Self { _interface: MagInterface::new()? })
++    }
++
++    pub fn show(&self, visible: bool) -> Result<()> {
++        if unsafe { MagShowSystemCursor(if visible { TRUE } else { FALSE }) } == FALSE {
++            return Err(Error::last_os_error());
++        }
++        Ok(())
++    }
+ }
+ pub type MagInitializeFunc = ::std::option::Option<unsafe extern "C" fn() -> BOOL>;
+ pub type MagUninitializeFunc = ::std::option::Option<unsafe extern "C" fn() -> BOOL>;
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -35,6 +35,8 @@
+ use crate::ipc::Data;
+ 
+ pub mod audio_service;
++#[cfg(windows)]
++pub(crate) mod host_cursor;
+ #[cfg(target_os = "windows")]
+ pub mod terminal_helper;
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -43,6 +43,11 @@
+ /// If it returns [`Some`], the action determines whether to start the UI or report failure.
+ #[cfg(not(any(target_os = "android", target_os = "ios")))]
+ pub fn core_main() -> Option<CoreMainAction> {
++    #[cfg(windows)]
++    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--restore-host-cursor")) {
++        crate::server::host_cursor::restore_on_eof();
++        return None;
++    }
+     if !crate::common::global_init() {
+         return None;
+     }
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -201,6 +201,12 @@
+ 
+ pub fn get_cursor() -> ResultType<Option<u64>> {
+     unsafe {
++        if crate::server::host_cursor::hidden() {
++            let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
++            if !arrow.is_null() {
++                return Ok(Some(arrow as u64));
++            }
++        }
+         #[allow(invalid_value)]
+         let mut ci: CURSORINFO = mem::MaybeUninit::uninit().assume_init();
+         ci.cbSize = std::mem::size_of::<CURSORINFO>() as _;
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -804,6 +804,10 @@
+                             log::info!("Change permission {} -> {}", name, enabled);
+                             if &name == "keyboard" {
+                                 conn.keyboard = enabled;
++                                #[cfg(windows)]
++                                if !enabled {
++                                    super::host_cursor::release(conn.inner.id());
++                                }
+                                 conn.send_permission(Permission::Keyboard, enabled).await;
+                                 if let Some(s) = conn.server.upgrade() {
+                                     s.write().unwrap().subscribe(
+@@ -3926,6 +3930,17 @@
+                     Some(misc::Union::Option(o)) => {
+                         if self.authed_conn_type() == Some(AuthConnType::Remote) {
+                             self.update_options(&o).await;
++                            // Only an explicit post-login option in an authorized desktop
++                            // session may hide the physical cursor. Never persist it at login.
++                            #[cfg(windows)]
++                            if let Ok(value @ (BoolOption::Yes | BoolOption::No)) =
++                                o.hide_host_cursor.enum_value()
++                            {
++                                let hide = value == BoolOption::Yes && self.authorized
++                                    && self.is_authed_remote_conn() && self.peer_keyboard_enabled()
++                                    && !self.closed;
++                                super::host_cursor::set(self.inner.clone(), hide);
++                            }
+                         } else if let Some(option) = self.scoped_update_option_message(&o) {
+                             self.update_options(&option).await;
+                         }
+@@ -5051,6 +5066,10 @@
+         if let Ok(q) = o.disable_keyboard.enum_value() {
+             if q != BoolOption::NotSet {
+                 self.disable_keyboard = q == BoolOption::Yes;
++                #[cfg(windows)]
++                if self.disable_keyboard {
++                    super::host_cursor::release(self.inner.id());
++                }
+                 if let Some(s) = self.server.upgrade() {
+                     s.write().unwrap().subscribe(
+                         super::clipboard_service::NAME,
+@@ -5302,6 +5321,8 @@
+     }
+ 
+     async fn on_close(&mut self, reason: &str, lock: bool) {
++        #[cfg(windows)]
++        super::host_cursor::release(self.inner.id());
+         if self.closed {
+             return;
+         }
+@@ -5999,6 +6020,7 @@
+             && option.custom_fps == 0
+             && Self::is_bool_option_not_set(option.lock_after_session_end)
+             && Self::is_bool_option_not_set(option.show_remote_cursor)
++            && Self::is_bool_option_not_set(option.hide_host_cursor)
+             && Self::is_bool_option_not_set(option.privacy_mode)
+             && Self::is_bool_option_not_set(option.block_input)
+             && Self::is_bool_option_not_set(option.disable_audio)
+@@ -6142,6 +6164,7 @@
+     fn option_has_non_view_camera_login_field(option: &OptionMessage) -> bool {
+         !(Self::is_bool_option_not_set(option.lock_after_session_end)
+             && Self::is_bool_option_not_set(option.show_remote_cursor)
++            && Self::is_bool_option_not_set(option.hide_host_cursor)
+             && Self::is_bool_option_not_set(option.privacy_mode)
+             && Self::is_bool_option_not_set(option.block_input)
+             && Self::is_bool_option_not_set(option.disable_clipboard)
+@@ -6161,6 +6184,7 @@
+             || option.supported_decoding.is_some()
+             || !Self::is_bool_option_not_set(option.lock_after_session_end)
+             || !Self::is_bool_option_not_set(option.show_remote_cursor)
++            || !Self::is_bool_option_not_set(option.hide_host_cursor)
+             || !Self::is_bool_option_not_set(option.privacy_mode)
+             || !Self::is_bool_option_not_set(option.block_input)
+             || !Self::is_bool_option_not_set(option.disable_audio)
+@@ -6763,6 +6787,8 @@
+ 
+ impl Drop for Connection {
+     fn drop(&mut self) {
++        #[cfg(windows)]
++        super::host_cursor::release(self.inner.id());
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         self.release_pressed_modifiers();
+ 
+@@ -6782,6 +6808,8 @@
+ }
+ 
+ extern "C" fn connection_shutdown_hook() {
++    #[cfg(windows)]
++    super::host_cursor::shutdown();
+     // https://stackoverflow.com/questions/35980148/why-does-an-atexit-handler-panic-when-it-accesses-stdout
+     // Please make sure there is no print in the call stack
+     #[cfg(any(target_os = "windows", target_os = "linux"))]
+--- /dev/null
++++ b/src/server/host_cursor.rs
+@@ -0,0 +1,210 @@
++//! All magnification calls run on one thread in the interactive server process.
++use super::{ConnInner, Subscriber};
++use crate::platform::windows;
++use base::message_proto::{
++    option_message::BoolOption, CursorPosition, Message, Misc, OptionMessage,
++};
++use hbb_common::log;
++use scrap::dxgi::mag::CursorMagnifier;
++use std::{
++    collections::HashMap,
++    io::{self, Read, Write},
++    process::{Child, Command, Stdio},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        mpsc, Arc, OnceLock,
++    },
++    thread,
++    time::{Duration, Instant},
++};
++
++static HIDDEN: AtomicBool = AtomicBool::new(false);
++static WORKER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
++
++enum Request {
++    Set(ConnInner, bool),
++    Release(i32),
++    Shutdown(mpsc::Sender<()>),
++}
++
++pub(super) fn set(conn: ConnInner, hide: bool) {
++    let worker = WORKER.get_or_init(|| {
++        let (tx, rx) = mpsc::channel();
++        thread::spawn(move || run(rx));
++        tx
++    });
++    let _ = worker.send(Request::Set(conn, hide));
++}
++
++pub(super) fn release(id: i32) {
++    if let Some(worker) = WORKER.get() {
++        let _ = worker.send(Request::Release(id));
++    }
++}
++
++pub(super) fn shutdown() {
++    if let Some(worker) = WORKER.get() {
++        let (done, wait) = mpsc::channel();
++        if worker.send(Request::Shutdown(done)).is_ok() {
++            let _ = wait.recv_timeout(Duration::from_secs(1));
++        }
++    }
++}
++
++pub(crate) fn hidden() -> bool {
++    HIDDEN.load(Ordering::Acquire)
++}
++
++fn interactive_desktop() -> bool {
++    windows::is_physical_console_session() == Some(true)
++        && !windows::desktop_changed()
++        && !windows::is_locked()
++        && !windows::is_prelogin()
++}
++
++// A restore-only child inherits a pipe. A normal release disarms it. If the
++// server dies (including TerminateProcess), EOF triggers independent recovery.
++pub(crate) fn restore_on_eof() {
++    let mut byte = [0u8];
++    if io::stdin().read_exact(&mut byte).is_ok() && byte == [1] {
++        return;
++    }
++    for _ in 0..20 {
++        if CursorMagnifier::new()
++            .and_then(|mag| mag.show(true))
++            .is_ok()
++        {
++            return;
++        }
++        thread::sleep(Duration::from_millis(100));
++    }
++}
++
++struct HiddenCursor {
++    mag: CursorMagnifier,
++    recovery: Child,
++}
++
++impl HiddenCursor {
++    fn acquire() -> io::Result<Self> {
++        let mag = CursorMagnifier::new()?;
++        let recovery = Command::new(std::env::current_exe()?)
++            .arg("--restore-host-cursor")
++            .stdin(Stdio::piped())
++            .spawn()?;
++        let guard = Self { mag, recovery };
++        if !interactive_desktop() {
++            return Err(io::Error::other("interactive desktop changed"));
++        }
++        guard.mag.show(false)?;
++        HIDDEN.store(true, Ordering::Release);
++        Ok(guard)
++    }
++}
++
++impl Drop for HiddenCursor {
++    fn drop(&mut self) {
++        HIDDEN.store(false, Ordering::Release);
++        if self.mag.show(true).is_ok() {
++            if let Some(mut pipe) = self.recovery.stdin.take() {
++                let _ = pipe.write_all(&[1]);
++            }
++        } else {
++            // Closing the pipe also retries restoration from a fresh process.
++            drop(self.recovery.stdin.take());
++        }
++    }
++}
++
++fn acknowledge(conn: &mut ConnInner, hidden: bool) {
++    let mut option = OptionMessage::new();
++    option.hide_host_cursor = if hidden {
++        BoolOption::Yes
++    } else {
++        BoolOption::No
++    }
++    .into();
++    let mut misc = Misc::new();
++    misc.set_option(option);
++    let mut msg = Message::new();
++    msg.set_misc(misc);
++    conn.send(Arc::new(msg));
++}
++
++fn run(rx: mpsc::Receiver<Request>) {
++    let mut owners = HashMap::<i32, ConnInner>::new();
++    let mut guard: Option<HiddenCursor> = None;
++    let mut last = None;
++    let mut check = Instant::now();
++    loop {
++        let request = if guard.is_some() {
++            rx.recv_timeout(Duration::from_millis(33))
++        } else {
++            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
++        };
++        match request {
++            Ok(Request::Set(mut conn, hide)) => {
++                if hide && guard.is_none() && interactive_desktop() {
++                    match HiddenCursor::acquire() {
++                        Ok(cursor) => guard = Some(cursor),
++                        Err(err) => log::warn!("Cannot hide the host cursor: {}", err),
++                    }
++                }
++                let active = hide && guard.is_some();
++                acknowledge(&mut conn, active);
++                if active {
++                    owners.insert(conn.id(), conn);
++                    last = None;
++                } else {
++                    owners.remove(&conn.id());
++                }
++            }
++            Ok(Request::Release(id)) => {
++                if let Some(mut conn) = owners.remove(&id) {
++                    acknowledge(&mut conn, false);
++                }
++            }
++            Ok(Request::Shutdown(done)) => {
++                drop(guard.take());
++                let _ = done.send(());
++                return;
++            }
++            Err(mpsc::RecvTimeoutError::Disconnected) => return,
++            Err(mpsc::RecvTimeoutError::Timeout) => {}
++        }
++        if owners.is_empty() {
++            drop(guard.take());
++            continue;
++        }
++        if let Some(cursor) = guard.as_mut() {
++            if check.elapsed() >= Duration::from_millis(100) {
++                check = Instant::now();
++                if !interactive_desktop() || !matches!(cursor.recovery.try_wait(), Ok(None)) {
++                    drop(guard.take());
++                    for (_, mut conn) in owners.drain() {
++                        acknowledge(&mut conn, false);
++                    }
++                    continue;
++                }
++            }
++        }
++        // The ordinary position service suppresses the sender's own movements.
++        // Send those positions to requesting sessions, even when Windows no longer
++        // reports CURSOR_SHOWING. Shape delivery uses the normal cursor service.
++        if let Some((x, y)) = windows::get_cursor_pos() {
++            if last != Some((x, y)) {
++                last = Some((x, y));
++                let mut msg = Message::new();
++                msg.set_cursor_position(CursorPosition {
++                    x,
++                    y,
++                    ..Default::default()
++                });
++                let msg = Arc::new(msg);
++                for conn in owners.values_mut() {
++                    conn.send(msg.clone());
++                }
++            }
++        }
++    }
++}

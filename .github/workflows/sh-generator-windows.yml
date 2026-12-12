@@ -135,6 +135,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
           Copy-Item -LiteralPath ./.github/patches/windows_ws_lan.py -Destination "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py"
+          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch -Destination $env:RUNNER_TEMP
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
@@ -173,6 +174,17 @@ jobs:
         if: env.VERSION == '1.5.3'
         shell: pwsh
         run: python "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py" --root .
+
+      - name: Apply native signaling, relay-only WSS and session cursor controls
+        if: env.VERSION == '1.5.3'
+        shell: pwsh
+        run: |
+          foreach ($patch in 'windows_relay_wss.patch', 'windows_host_cursor.patch') {
+            git apply --check "$env:RUNNER_TEMP/$patch"
+            if ($LASTEXITCODE -ne 0) { throw "Patch check failed for $patch" }
+            git apply "$env:RUNNER_TEMP/$patch"
+            if ($LASTEXITCODE -ne 0) { throw "Patch failed for $patch" }
+          }
 
       - name: Configure RDGen signed Windows updates
         if: env.rdgen_update_base != ''
@@ -404,6 +416,8 @@ jobs:
                           f.write(t.replace(old, new, 1))
                       print("Successfully patched Rust printer port")
                   else:
+                      if os.environ.get("VERSION") == "1.5.3":
+                          raise SystemExit("get_port_name() signature not matched in Rust source")
                       print("Warning: get_port_name() signature not matched in Rust source")
 
           # patch C++ MSI Custom Action
@@ -414,13 +428,20 @@ jobs:
               if "printer-spool" in t:
                   print("MSI printer port already points to spool file")
               else:
-                  pattern = r'(RD_PRINTER_PORT\s*=\s*)L"[^"]*"'
+                  pattern = r'(RD_PRINTER_PORT\s*=\s*)(?:L"[^"]*"|printerName\.c_str\(\))'
                   new_t, n = re.subn(pattern, lambda m: m.group(1) + 'L"%s"' % literal, t, count=1)
                   if n == 1:
+                      if os.environ.get("VERSION") == "1.5.3":
+                          old = "checkDeleteLocalPort(printerName.c_str());"
+                          if new_t.count(old) != 1:
+                              raise SystemExit("Unexpected printer removal code")
+                          new_t = new_t.replace(old, 'checkDeleteLocalPort(L"%s");' % literal)
                       with open(cpp, "w", encoding="utf-8") as f:
                           f.write(new_t)
                       print("Successfully patched MSI CustomAction printer port")
                   else:
+                      if os.environ.get("VERSION") == "1.5.3":
+                          raise SystemExit("RD_PRINTER_PORT not matched in RemotePrinter.cpp")
                       print("Warning: RD_PRINTER_PORT not matched in RemotePrinter.cpp")
           
       - name: magick stuff
