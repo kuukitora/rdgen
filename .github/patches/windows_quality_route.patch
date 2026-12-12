@@ -3,7 +3,7 @@
 @@ -390,6 +390,17 @@
              || crate::get_webrtc_enabled())
  }
-
+ 
 +fn lan_address(ip: std::net::IpAddr) -> bool {
 +    match ip {
 +        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
@@ -17,7 +17,7 @@
 +
  impl Client {
      const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
-
+ 
 @@ -468,7 +479,11 @@
                      true,
                      None,
@@ -81,7 +81,7 @@
 @@ -1088,6 +1088,19 @@
          )
      }
-
+ 
 +    /// Use the nominated remote candidate, not the rendezvous address.
 +    pub async fn nominated_route(&self) -> Option<(bool, std::net::IpAddr)> {
 +        let dtls = self.pc.sctp().transport();
@@ -173,7 +173,7 @@
      clearPermissions();
      dialogManager.dismissAll();
 @@ -3919,6 +3922,21 @@
-
+ 
    bool get show => _show;
    QualityMonitorData get data => _data;
 +
@@ -191,7 +191,7 @@
 +    if (transport.isEmpty || transport == 'TCP/IP' || transport == 'WebRTC/unknown') return '直连 P2P';
 +    return '公网 P2P';
 +  }
-
+ 
    // Only a WebRTC session on the web names its transport here: web has no
    // session tab to show it on (the desktop tab's tooltip already does), and
 --- a/flutter/lib/common/widgets/overlay.dart
