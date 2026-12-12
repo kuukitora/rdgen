@@ -500,11 +500,33 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
-      - name: Install flutter
-        uses: subosito/flutter-action@v2.12.0 #https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+      - name: Install Flutter SDK for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $releases = 'https://storage.googleapis.com/flutter_infra_release/releases'
+          $archive = "flutter_windows_$($env:FLUTTER_VERSION)-stable.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $sdk = Join-Path $env:RUNNER_TEMP 'flutter'
+          $metadata = Invoke-RestMethod "$releases/releases_windows.json" -MaximumRetryCount 3
+          $release = @($metadata.releases | Where-Object { $_.archive -eq "stable/windows/$archive" })
+          if ($release.Count -ne 1 -or $release[0].sha256 -notmatch '^[a-f0-9]{64}$') {
+            throw 'Missing or ambiguous Flutter SDK digest'
+          }
+          curl.exe --fail --location --retry 3 "$releases/stable/windows/$archive" --output $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $release[0].sha256) {
+            throw 'Flutter SDK checksum mismatch'
+          }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP
+          if (!(Test-Path -LiteralPath "$sdk/bin/flutter.bat" -PathType Leaf)) {
+            throw 'Flutter SDK extraction failed'
+          }
+          Remove-Item -LiteralPath $zip
+          "FLUTTER_ROOT=$sdk" >> $env:GITHUB_ENV
+          "PUB_CACHE=$env:RUNNER_TEMP/pub-cache" >> $env:GITHUB_ENV
+          "$sdk/bin" >> $env:GITHUB_PATH
+          "$env:RUNNER_TEMP/pub-cache/bin" >> $env:GITHUB_PATH
 
       # https://github.com/flutter/flutter/issues/155685
       - name: Replace engine with rustdesk custom flutter engine
