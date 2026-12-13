@@ -63,7 +63,40 @@
                  }
                  .boxed(),
              );
-@@ -5716,6 +5736,12 @@
+@@ -2948,6 +2968,8 @@
+ #[derive(Default)]
+ pub struct LoginConfigHandler {
+     hide_host_cursor: bool,
++    // An in-session toggle must not change the next connection or the peer file.
++    session_quality_monitor: config::ShowQualityMonitor,
+     id: String,
+     pub conn_type: ConnType,
+     pub is_terminal_admin: bool,
+@@ -3331,6 +3353,10 @@
+     // `toggle_option()` is only called in a session.
+     // Custom client advanced settings will not effect this function.
+     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
++        if name == "show-quality-monitor" && self.conn_type == ConnType::DEFAULT_CONN {
++            self.session_quality_monitor.v = !self.session_quality_monitor.v;
++            return None;
++        }
+         if name == "hide-host-cursor" {
+             self.hide_host_cursor = !self.hide_host_cursor;
+             return Some(Self::host_cursor_message(self.hide_host_cursor));
+@@ -3628,7 +3654,11 @@
+         } else if name == "disable-clipboard" {
+             self.config.disable_clipboard.v
+         } else if name == "show-quality-monitor" {
+-            self.config.show_quality_monitor.v
++            if self.conn_type == ConnType::DEFAULT_CONN {
++                self.session_quality_monitor.v
++            } else {
++                self.config.show_quality_monitor.v
++            }
+         } else if name == "allow_swap_key" {
+             self.config.allow_swap_key.v
+         } else if name == "view-only" {
+@@ -5715,6 +5745,12 @@
              log::debug!("{err}");
              anyhow!(err)
          })?;
@@ -153,6 +186,19 @@
                              self.handler.update_quality_status(QualityStatus {
                                  speed: Some(speed),
                                  fps,
+@@ -1772,7 +1791,11 @@
+                         // Only request hiding after login. Until the host acknowledges it,
+                         // keep normal cursor handling for older or unsupported hosts.
+                         if !self.is_connected && self.handler.is_default() {
+-                            self.handler.lc.write().unwrap().hide_host_cursor = false;
++                            {
++                                let mut lc = self.handler.lc.write().unwrap();
++                                lc.hide_host_cursor = false;
++                                lc.session_quality_monitor = Default::default();
++                            }
+                             if peer_platform == "Windows"
+                                 && !pi.displays.is_empty()
+                                 && *self.handler.server_keyboard_enabled.read().unwrap()
 --- a/flutter/lib/models/model.dart
 +++ b/flutter/lib/models/model.dart
 @@ -271,6 +271,7 @@
@@ -172,7 +218,15 @@
      bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
      clearPermissions();
      dialogManager.dismissAll();
-@@ -3919,6 +3922,21 @@
+@@ -1466,6 +1469,7 @@
+       parent.target?.elevationModel.onPeerInfo(_pi);
+     }
+     if (connType == ConnType.defaultConn) {
++      parent.target?.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+       setViewOnly(
+           peerId,
+           bind.sessionGetToggleOptionSync(
+@@ -3919,6 +3923,21 @@
  
    bool get show => _show;
    QualityMonitorData get data => _data;
@@ -196,11 +250,58 @@
    // session tab to show it on (the desktop tab's tooltip already does), and
 --- a/flutter/lib/common/widgets/overlay.dart
 +++ b/flutter/lib/common/widgets/overlay.dart
-@@ -594,6 +594,7 @@
+@@ -594,6 +594,12 @@
                    child: Column(
                      crossAxisAlignment: CrossAxisAlignment.start,
                      children: [
++                      Center(
++                        child: Text(translate('Quality monitor'),
++                            style: const TextStyle(
++                                color: Colors.white, fontWeight: FontWeight.w600)),
++                      ),
 +                      _row('连接方式', qualityMonitorModel.connectionPath),
                        _row("Speed", qualityMonitorModel.data.speed ?? '-'),
                        _row("FPS", qualityMonitorModel.data.fps ?? '-'),
                        // let delay be 0 if fps is 0
+--- a/libs/hbb_common/src/config.rs
++++ b/libs/hbb_common/src/config.rs
+@@ -2488,6 +2488,7 @@
+             }
+             keys::OPTION_CUSTOM_IMAGE_QUALITY => self.get_num_string(key, 50.0, 10.0, 0xFFF as f64),
+             keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 30.0, 5.0, 120.0),
++            "show_quality_monitor" => self.get_string(key, "Y", vec!["N"]),
+             keys::OPTION_ENABLE_FILE_COPY_PASTE => self.get_string(key, "Y", vec!["", "N"]),
+             keys::OPTION_EDGE_SCROLL_EDGE_THICKNESS => self.get_num_string(key, 100, 20, 150),
+             keys::OPTION_TRACKPAD_SPEED => self.get_num_string(key, 100, 10, 1000),
+--- a/src/lang/cn.rs
++++ b/src/lang/cn.rs
+@@ -127,7 +127,8 @@
+         ("Optimize reaction time", "速度最优化"),
+         ("Custom", "自定义"),
+         ("Show remote cursor", "显示远程光标"),
+-        ("Show quality monitor", "显示质量监测"),
++        ("Show quality monitor", "显示质量检测"),
++        ("Quality monitor", "质量检测"),
+         ("Disable clipboard", "禁用剪贴板"),
+         ("Lock after session end", "会话结束后锁定远程电脑"),
+         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
+--- a/src/lang/tw.rs
++++ b/src/lang/tw.rs
+@@ -127,7 +127,8 @@
+         ("Optimize reaction time", "最佳化反應時間"),
+         ("Custom", "自訂"),
+         ("Show remote cursor", "顯示遠端游標"),
+-        ("Show quality monitor", "顯示品質監測"),
++        ("Show quality monitor", "显示质量检测"),
++        ("Quality monitor", "质量检测"),
+         ("Disable clipboard", "停用剪貼簿"),
+         ("Lock after session end", "工作階段結束後鎖定電腦"),
+         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
+--- a/src/ui/remote.tis
++++ b/src/ui/remote.tis
+@@ -584,4 +584,5 @@
+     function render() {
+         return <div >
++            <div>{translate('Quality monitor')}</div>
+             <div>
+                 Speed: {qualityMonitorData[0]}

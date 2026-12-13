@@ -10,7 +10,7 @@
  message TestDelay {
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -2874,6 +2874,7 @@
+@@ -2947,6 +2947,7 @@
  /// Login config handler for [`Client`].
  #[derive(Default)]
  pub struct LoginConfigHandler {
@@ -18,28 +18,33 @@
      id: String,
      pub conn_type: ConnType,
      pub is_terminal_admin: bool,
-@@ -3247,6 +3248,20 @@
+@@ -3014,4 +3015,14 @@
+ impl LoginConfigHandler {
++    fn host_cursor_message(hide: bool) -> Message {
++        let mut option = OptionMessage::new();
++        option.hide_host_cursor = if hide { BoolOption::Yes } else { BoolOption::No }.into();
++        let mut misc = Misc::new();
++        misc.set_option(option);
++        let mut msg = Message::new();
++        msg.set_misc(misc);
++        msg
++    }
++
+     pub(crate) fn set_hash(&mut self, hash: Hash) {
+         self.hash = hash;
+     }
+@@ -3320,6 +3331,10 @@
      // `toggle_option()` is only called in a session.
      // Custom client advanced settings will not effect this function.
      pub fn toggle_option(&mut self, name: String) -> Option<Message> {
 +        if name == "hide-host-cursor" {
 +            self.hide_host_cursor = !self.hide_host_cursor;
-+            let mut option = OptionMessage::new();
-+            option.hide_host_cursor = if self.hide_host_cursor {
-+                BoolOption::Yes.into()
-+            } else {
-+                BoolOption::No.into()
-+            };
-+            let mut misc = Misc::new();
-+            misc.set_option(option);
-+            let mut msg = Message::new();
-+            msg.set_misc(misc);
-+            return Some(msg);
++            return Some(Self::host_cursor_message(self.hide_host_cursor));
 +        }
          let mut option = OptionMessage::default();
          let mut config = self.load_config();
          if name == "show-remote-cursor" {
-@@ -3522,6 +3537,9 @@
+@@ -3595,6 +3610,9 @@
      // `get_toggle_option()` is only called in a session.
      // Custom client advanced settings will not effect this function.
      pub fn get_toggle_option(&self, name: &str) -> bool {
@@ -49,17 +54,29 @@
          if name == "show-remote-cursor" {
              self.config.show_remote_cursor.v
          } else if name == "lock-after-session-end" {
-@@ -3708,6 +3726,7 @@
-     /// * `username` - The name of the peer.
-     /// * `pi` - The peer info.
-     pub fn handle_peer_info(&mut self, pi: &PeerInfo) {
-+        self.hide_host_cursor = false;
-         if !pi.version.is_empty() {
-             self.version = hbb_common::get_version_number(&pi.version);
-         }
 --- a/src/client/io_loop.rs
 +++ b/src/client/io_loop.rs
-@@ -2272,6 +2272,14 @@
+@@ -1767,6 +1767,19 @@
+                             if !self.check_terminal_support(&peer_version) {
+                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                                 return false;
++                            }
++                        }
++                        // Only request hiding after login. Until the host acknowledges it,
++                        // keep normal cursor handling for older or unsupported hosts.
++                        if !self.is_connected && self.handler.is_default() {
++                            self.handler.lc.write().unwrap().hide_host_cursor = false;
++                            if peer_platform == "Windows"
++                                && !pi.displays.is_empty()
++                                && *self.handler.server_keyboard_enabled.read().unwrap()
++                                && !self.handler.lc.read().unwrap().view_only.v
++                            {
++                                let msg = client::LoginConfigHandler::host_cursor_message(true);
++                                allow_err!(peer.send(&msg).await);
+                             }
+                         }
+                         self.handler.handle_peer_info(pi);
+@@ -2272,6 +2285,14 @@
                      Some(misc::Union::ChatMessage(c)) => {
                          self.handler.new_message(c.text);
                      }
