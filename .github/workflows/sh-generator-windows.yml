@@ -135,7 +135,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
           Copy-Item -LiteralPath ./.github/patches/windows_ws_lan.py -Destination "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py"
-          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch, ./.github/patches/windows_quality_route.patch -Destination $env:RUNNER_TEMP
+          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch, ./.github/patches/windows_quality_route.patch, ./.github/patches/windows_admin_connect.patch -Destination $env:RUNNER_TEMP
 
       - name: Checkout source code
         if: ${{ env.VERSION != 'master' }}
@@ -179,7 +179,11 @@ jobs:
         if: env.VERSION == '1.5.3'
         shell: pwsh
         run: |
-          foreach ($patch in 'windows_relay_wss.patch', 'windows_host_cursor.patch', 'windows_quality_route.patch') {
+          $patches = @('windows_relay_wss.patch', 'windows_host_cursor.patch', 'windows_quality_route.patch')
+          if ($env:rdgen_update_base -match '/updates/admin/') {
+            $patches += 'windows_admin_connect.patch'
+          }
+          foreach ($patch in $patches) {
             git apply --check "$env:RUNNER_TEMP/$patch"
             if ($LASTEXITCODE -ne 0) { throw "Patch check failed for $patch" }
             git apply "$env:RUNNER_TEMP/$patch"

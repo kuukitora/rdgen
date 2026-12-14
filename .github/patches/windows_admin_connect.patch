@@ -1,0 +1,98 @@
+diff --git a/src/client.rs b/src/client.rs
+index ea71ca4..43695ed 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -4762,6 +4762,21 @@ pub async fn handle_hash(
+         return true;
+     }
+ 
++    // Keep the managed credential out of LoginConfigHandler, including its
++    // reconnect token, remembered password and address-book sync paths.
++    if password.is_empty() && !request_approval && !trust.betterdesk_attempted {
++        trust.betterdesk_attempted = true;
++        let id = {
++            let login = lc.read().unwrap();
++            login.other_server.is_none().then(|| login.id.clone())
++        };
++        if let Some(id) = id {
++            if let Some(digest) = betterdesk_password_digest(&id, &hash.salt).await {
++                password = digest;
++            }
++        }
++    }
++
+     let password = if password.is_empty() {
+         // login without password, the remote side can click accept
+         if !request_approval {
+@@ -4801,6 +4816,58 @@ pub async fn handle_hash(
+     true
+ }
+ 
++async fn betterdesk_password_digest(id: &str, salt: &str) -> Option<Vec<u8>> {
++    #[derive(Deserialize)]
++    struct ConnectPassword {
++        password_set: bool,
++        password: String,
++    }
++
++    if !crate::common::is_valid_untrusted_peer_id(id)
++        || matches!(id, "." | "..")
++        || crate::common::is_direct_ip_access(id)
++    {
++        return None;
++    }
++    // Use only the explicitly configured API origin. Never forward bearer
++    // credentials to an inferred server or follow a redirect.
++    let mut url = url::Url::parse(Config::get_option("api-server").trim()).ok()?;
++    if url.scheme() != "https"
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
++        return None;
++    }
++    url.path_segments_mut()
++        .ok()?
++        .pop_if_empty()
++        .extend(["api", "peers", id, "connect-password"]);
++    let token = LocalConfig::get_option("access_token");
++    if token.trim().is_empty() {
++        return None;
++    }
++    let client = reqwest::Client::builder()
++        .timeout(std::time::Duration::from_millis(2500))
++        .redirect(reqwest::redirect::Policy::none())
++        .retry(reqwest::retry::never())
++        .build()
++        .ok()?;
++    let response = client.get(url).bearer_auth(token).send().await.ok()?;
++    if response.status() != reqwest::StatusCode::OK {
++        return None;
++    }
++    let reply = response.json::<ConnectPassword>().await.ok()?;
++    if !reply.password_set || reply.password.is_empty() {
++        return None;
++    }
++    let mut hasher = Sha256::new();
++    hasher.update(reply.password.as_bytes());
++    hasher.update(salt);
++    Some(hasher.finalize().to_vec())
++}
++
+ #[inline]
+ fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
+     let access_token = LocalConfig::get_option("access_token");
+diff --git a/src/trusted_devices/client.rs b/src/trusted_devices/client.rs
+index 96a3ae9..5647913 100644
+--- a/src/trusted_devices/client.rs
++++ b/src/trusted_devices/client.rs
+@@ -12,6 +12,8 @@ use std::convert::TryInto;
+ 
+ #[derive(Default)]
+ pub struct Session {
++    // One lookup per transport session, even if the peer repeats its challenge.
++    pub(crate) betterdesk_attempted: bool,
+     credentials: Option<Credentials>,
+     supported: bool,
+     requested: bool,
