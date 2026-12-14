@@ -183,7 +183,7 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
           Copy-Item -LiteralPath ./.github/patches/windows_ws_lan.py -Destination "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py"
-          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch, ./.github/patches/windows_quality_route.patch, ./.github/patches/windows_admin_connect.patch -Destination $env:RUNNER_TEMP
+          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch, ./.github/patches/windows_quality_route.patch, ./.github/patches/windows_admin_connect.patch, ./.github/patches/windows_host_cm.patch -Destination $env:RUNNER_TEMP
           Copy-Item -LiteralPath ./printer-adapter -Destination "$env:RUNNER_TEMP/rdgen-printer-adapter" -Recurse
           if ('${{ inputs.quiet_setup }}' -eq 'true') {
             Copy-Item -LiteralPath ./.github/patches/quiet_setup.cpp -Destination "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp"
@@ -235,6 +235,8 @@ jobs:
           $patches = @('windows_relay_wss.patch', 'windows_host_cursor.patch', 'windows_quality_route.patch')
           if ($env:rdgen_update_base -match '/updates/admin/') {
             $patches += 'windows_admin_connect.patch'
+          } elseif ($env:rdgen_update_base -match '/updates/host/') {
+            $patches += 'windows_host_cm.patch'
           }
           foreach ($patch in $patches) {
             git apply --check "$env:RUNNER_TEMP/$patch"
