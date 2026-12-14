@@ -12,7 +12,16 @@ from django.test import RequestFactory, SimpleTestCase, TestCase, override_setti
 
 from .api_views import validate_generate_params
 from .forms import GenerateForm
-from .views import get_full_url, _norm_hex_color
+from .views import get_full_url, get_zip, _norm_hex_color
+
+
+class BuildInputDownloadTests(SimpleTestCase):
+    def test_missing_archive_can_be_staged_and_downloaded(self):
+        request = RequestFactory().get('/get_zip', {'filename': 'input.zip'})
+        with mock.patch('builtins.open', side_effect=FileNotFoundError):
+            self.assertEqual(get_zip(request).status_code, 404)
+        with mock.patch('builtins.open', mock.mock_open(read_data=b'encrypted archive')):
+            self.assertEqual(get_zip(request).content, b'encrypted archive')
 
 
 class ThemeColorValidationTests(SimpleTestCase):

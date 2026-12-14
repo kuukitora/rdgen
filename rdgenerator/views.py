@@ -828,8 +828,12 @@ def get_zip(request):
     file_path = os.path.abspath(os.path.join(base_dir, filename))
     if not file_path.startswith(base_dir + os.sep):
         return HttpResponseForbidden("Invalid filename")
-    with open(file_path, 'rb') as file:
-        response = HttpResponse(file, headers={
+    try:
+        archive = open(file_path, 'rb')
+    except FileNotFoundError:
+        return HttpResponse("Build input archive missing. Stage it again before dispatch.", status=404)
+    with archive:
+        response = HttpResponse(archive, headers={
             'Content-Type': 'application/vnd.microsoft.portable-executable',
             'Content-Disposition': f'attachment; filename="{filename}"'
         })
