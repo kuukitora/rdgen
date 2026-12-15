@@ -38,7 +38,7 @@ def patch(root, template, origin):
         raise ValueError('Unsupported RustDesk WebSocket layout')
     strict = '''    pub async fn new_rdgen_strict(url: &str, ms_timeout: u64) -> ResultType<Self> {
         if !url.starts_with("wss://") {
-            bail!("Inventory requires secure WebSocket");
+            anyhow::bail!("Inventory requires secure WebSocket");
         }
         let proxy_conf = Config::get_socks();
         let (stream, addr) = Self::try_connect(
