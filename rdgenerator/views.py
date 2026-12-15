@@ -15,8 +15,10 @@ import pyzipper
 from django.conf import settings as _settings
 from django.db.models import Q
 from .forms import GenerateForm, HEX_COLOR_RE
+from .advanced_keys import ADVANCED_KEYS
 from .models import GithubRun
 from .updates import channel_config, version_order
+from .versions import latest_release_version
 from PIL import Image
 from urllib.parse import quote, urlsplit
 
@@ -74,7 +76,7 @@ def generate_custom_client(params, full_url):
     user_secret = params.get('sh_secret_field', '')
     selfhosted = (_settings.SH_SECRET == user_secret)
     platform = params.get('platform', 'windows')
-    version = params.get('version', '1.5.3')
+    version = params.get('version') or latest_release_version()
     app_version = params.get('app_version', '')
     # app_version overrides the version string embedded in the built client
     # without changing the git tag that version selects. If left empty, the
@@ -172,6 +174,9 @@ def generate_custom_client(params, full_url):
     themeSurfaceDark = _norm_hex_color(params.get('themeSurfaceDark', ''))
     themeMeColor = _norm_hex_color(params.get('themeMeColor', ''))
     passApproveMode = params.get('passApproveMode', 'password-click')
+    verificationMethod = params.get('verificationMethod') or 'use-both-passwords'
+    if verificationMethod not in ('use-temporary-password', 'use-permanent-password', 'use-both-passwords'):
+        verificationMethod = 'use-both-passwords'
     denyLan = params.get('denyLan', False)
     enableDirectIP = params.get('enableDirectIP', False)
     autoClose = params.get('autoClose', False)
@@ -186,6 +191,7 @@ def generate_custom_client(params, full_url):
     enableBlockingInput = params.get('enableBlockingInput', True)
     enableRemoteModi = params.get('enableRemoteModi', False)
     removeWallpaper = params.get('removeWallpaper', True)
+    allowDrmCapture = params.get('allowDrmCapture', False)
     defaultManual = params.get('defaultManual', '')
     overrideManual = params.get('overrideManual', '')
     enablePrinter = params.get('enablePrinter', True)
@@ -259,6 +265,7 @@ def generate_custom_client(params, full_url):
     decodedCustom['override-settings'] = {}
     decodedCustom['default-settings'] = {}
     override = decodedCustom['override-settings']
+    default = decodedCustom['default-settings']
 
     # Remove the "Powered by <app>" link entirely. RustDesk ships a built-in
     # option for this that BOTH the Flutter UI (loadPowered) and the Sciter UI
@@ -301,6 +308,8 @@ def generate_custom_client(params, full_url):
         enableBlockingInput = enableRemoteModi = False
         enablePrinter = enableCamera = enableTerminal = False
 
+    default['verification-method'] = verificationMethod
+
     override['access-mode'] = permissionsType
     override['enable-keyboard'] = 'Y' if enableKeyboard else 'N'
     override['enable-clipboard'] = 'Y' if enableClipboard else 'N'
@@ -312,15 +321,20 @@ def generate_custom_client(params, full_url):
     override['enable-block-input'] = 'Y' if enableBlockingInput else 'N'
     override['allow-remote-config-modification'] = 'Y' if enableRemoteModi else 'N'
     override['direct-server'] = 'Y' if enableDirectIP else 'N'
-    # A baked permanent password is authoritative: make it the permanent
-    # password method instead of silently leaving "both passwords" enabled.
-    override['verification-method'] = 'use-permanent-password' if permPass else 'use-both-passwords'
-    # hide_cm() only returns true with approve-mode=password and a permanent
-    # password, so do not advertise the feature when it cannot work.
-    effective_hidecm = bool(hidecm and permPass)
+    # hide_cm() only returns true with approve-mode=password,
+    # verification-method=use-permanent-password and a permanent password, so do
+    # not advertise the feature when it cannot work.
+    effective_hidecm = bool(
+        hidecm and permPass and verificationMethod == 'use-permanent-password'
+    )
     override['approve-mode'] = 'password' if effective_hidecm else passApproveMode
     override['allow-hide-cm'] = 'Y' if effective_hidecm else 'N'
     override['allow-remove-wallpaper'] = 'Y' if removeWallpaper else 'N'
+    # Wayland DRM capture is compiled into 1.5.4+ Linux builds and stays off at
+    # runtime until allow-drm-capture is on.  override-settings also applies to
+    # machines that already saved a config with the option off.
+    if allowDrmCapture:
+        override['allow-drm-capture'] = 'Y'
     override['enable-remote-printer'] = 'Y' if enablePrinter else 'N'
     override['enable-camera'] = 'Y' if enableCamera else 'N'
     override['enable-terminal'] = 'Y' if enableTerminal else 'N'
@@ -559,7 +573,10 @@ def generator_view(request):
     else:
         form = GenerateForm()
     #return render(request, 'maintenance.html')
-    return render(request, 'generator.html', {'form': form})
+    return render(request, 'generator.html', {
+        'form': form,
+        'advanced_keys': ADVANCED_KEYS,
+    })
 
 
 def _expected_files_for_platform(filename, platform):
@@ -571,7 +588,6 @@ def _expected_files_for_platform(filename, platform):
     elif platform == 'linux':
         return [
             f"{filename}-x86_64.deb",
-            f"{filename}-unattended-wayland-x86_64.deb",
             f"{filename}-x86_64.rpm",
             f"{filename}-suse-x86_64.rpm",
             f"{filename}-x86_64.pkg.tar.zst",
@@ -612,6 +628,10 @@ def check_for_file(request):
 
     if gh_run.status == "success":
         expected = _expected_files_for_platform(filename, platform)
+        if platform == 'linux':
+            legacy_deb = f"{filename}-unattended-wayland-x86_64.deb"
+            if os.path.isfile(os.path.join('exe', uuid, legacy_deb)):
+                expected.insert(1, legacy_deb)
         existing_files = []
         missing_files = []
         for f in expected:

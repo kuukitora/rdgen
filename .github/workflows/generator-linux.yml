@@ -143,6 +143,19 @@ jobs:
           repository: rustdesk/rustdesk
           submodules: recursive
 
+      # RustDesk 1.5.4+ compiles DRM capture into every Linux Flutter build
+      # and bundles libdrmtap in the stock package (build.py grew --no-drm and
+      # build_libdrmtap_so; the old opt-in --drm variant is gone). Older tags
+      # keep the stock feature list: they have no DRM to bundle.
+      - name: Detect DRM support
+        shell: bash
+        run: |
+          if grep -q -- "--no-drm" build.py && grep -q "build_libdrmtap_so" build.py; then
+            echo "DRM_IN_STOCK_BUILD=true" >> "$GITHUB_ENV"
+          else
+            echo "DRM_IN_STOCK_BUILD=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Set custom app version
         continue-on-error: true
         if: ${{ inputs.app_version != '' }}
@@ -266,6 +279,16 @@ jobs:
             mv ./res/icon.png ./res/icon.png.bak
             mv ./res/tray-icon.ico ./res/tray-icon.ico.bak
             wget -O ./res/icon.png ${{ env.iconlink_url }}/get_png?filename=${{ env.iconlink_file }}"&"uuid=${{ env.iconlink_uuid }}
+            # flutter_launcher_icons 0.13.1 (package:image 4.x) throws a
+            # RangeError while decoding indexed-colour PNGs (issue #615), which
+            # simple logos often are. Normalise to 8-bit RGBA before any
+            # launcher icon is generated from it.
+            convert ./res/icon.png -background none -alpha on PNG32:./res/icon.rgba.png
+            mv ./res/icon.rgba.png ./res/icon.png
+            # flutter_launcher_icons also generates the macOS set from the stock
+            # res/mac-icon.png, which is an indexed PNG too.
+            convert ./res/mac-icon.png -background none -alpha on PNG32:./res/mac-icon.rgba.png
+            mv ./res/mac-icon.rgba.png ./res/mac-icon.png
             mv ./res/32x32.png ./res/32x32.png.bak
             mv ./res/64x64.png ./res/64x64.png.bak
             mv ./res/128x128.png ./res/128x128.png.bak
@@ -456,6 +479,24 @@ jobs:
           name: bridge-artifact
           path: ./
 
+      # The ubuntu18.04 packaging container's meson is too old to build
+      # libdrmtap, so build it here from the pin in build.py and hand the .so to
+      # the container via DRMTAP_PREBUILT_DIR, as upstream flutter-build.yml does.
+      - name: Build libdrmtap
+        if: env.DRM_IN_STOCK_BUILD == 'true'
+        run: |
+          sudo apt-get install -y meson ninja-build pkg-config \
+            libdrm-dev libegl1-mesa-dev libgles2-mesa-dev
+          python3 - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("b", "build.py")
+          b = importlib.util.module_from_spec(spec)
+          sys.argv = ["build.py"]
+          spec.loader.exec_module(b)
+          print(f"::notice::built {b.build_libdrmtap_so()}")
+          PY
+        shell: bash
+
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8
         name: Build rustdesk
         id: vcpkg
@@ -533,6 +574,22 @@ jobs:
             # start build
             pushd /workspace
             export VCPKG_ROOT=/opt/artifacts/vcpkg
+            if [[ "${{ env.DRM_IN_STOCK_BUILD }}" == "true" ]]; then
+              # 1.5.4+ builds DRM capture into the stock package. Ask build.py
+              # for the feature list so the cargo line and the packaging step
+              # that bundles libdrmtap cannot drift apart.
+              FEATURES=$(python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --print-features)
+              export DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg
+              for want in drm drm-wake; do
+                case ",$FEATURES," in
+                  *",$want,"*) ;;
+                  *) echo "::error::build.py returned no '$want' feature: $FEATURES"; exit 1 ;;
+                esac
+              done
+            else
+              FEATURES="hwcodec,flutter,unix-file-copy-paste"
+            fi
+            echo "cargo features: $FEATURES"
             if [[ "${{ matrix.job.arch }}" == "aarch64" ]]; then
               export JOBS="--jobs 3"
             else
@@ -545,7 +602,7 @@ jobs:
             sed -ie 's|\({home}/{p}/{app_name0}2\?.toml\)|\\"\1\\"|g' src/platform/linux.rs
             sed -ie 's|\(/root/{p}/\)|\\"\1\\"|g' src/platform/linux.rs
 
-            cargo build --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste --release
+            cargo build --lib $JOBS --features "$FEATURES" --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
@@ -669,6 +726,10 @@ jobs:
                   sed -ie '/\${\?HBB}\?/!{/\(^Name:\|\/usr\|\/etc\|systemctl\)/s|rustdesk|${{ env.appname }}|g}' "$file"
                   sed -ie '/\${\?HBB}\?/{/^install/s|\(\/usr\/.*\/\)rustdesk|\1${{ env.appname }}|g}' "$file"
                   sed -ie '/\${\?HBB}\?/{/^mkdir/s|rustdesk|${{ env.appname }}|g}' "$file"
+                  # libdrmtap is dlopen-ed from the absolute /usr/lib/rustdesk
+                  # path compiled into librustdesk.so, so that directory must
+                  # stay unrenamed even on a white-labelled package.
+                  sed -ie "s|/usr/lib/${{ env.appname }}|/usr/lib/rustdesk|g" "$file"
                   for extension in ".desktop" "-link.desktop" ".service"; do
                     sed -ie "/^%files$/i\mv %{buildroot}/usr/share/${{ env.appname }}/files/rustdesk$extension %{buildroot}/usr/share/${{ env.appname }}/files/${{ env.appname }}$extension" "$file"
                     sed -ie "/^%files$/i\sed -ie 's|RustDesk|${{ env.appname }}|g' %{buildroot}/usr/share/${{ env.appname }}/files/${{ env.appname }}$extension" "$file"
@@ -738,6 +799,41 @@ jobs:
             for name in *.rpm; do
                 mv "$name" /workspace/output/"${{ env.filename }}-suse-${{ matrix.job.arch }}.rpm"
             done
+
+            # The specs install libdrmtap only when DRMTAP_PREBUILT_DIR (or the
+            # pinned checkout) has it, so verify both rpms carry it.
+            if [[ "${{ env.DRM_IN_STOCK_BUILD }}" == "true" ]]; then
+              for name in /workspace/output/*.rpm; do
+                if ! rpm -qlp "$name" | grep -qx /usr/lib/rustdesk/libdrmtap.so.0; then
+                  echo "::error::$name has no /usr/lib/rustdesk/libdrmtap.so.0"
+                  exit 1
+                fi
+              done
+            fi
+
+      # build.py can exit 0 on some inner failures, so check the artifact rather
+      # than the status: the deb must carry libdrmtap and a binary that dlopens it.
+      - name: Check the deb carries libdrmtap
+        if: env.DRM_IN_STOCK_BUILD == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="output/${{ env.filename }}-${{ matrix.job.arch }}.deb"
+          contents="$(dpkg-deb -c "$deb")"
+          if [[ ! "$contents" =~ usr/lib/rustdesk/libdrmtap\.so\.0\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::$deb has no versioned libdrmtap.so.0.x.y"
+            exit 1
+          fi
+          if [[ "$contents" != *"usr/lib/rustdesk/libdrmtap.so.0 ->"* ]]; then
+            echo "::error::$deb has no libdrmtap.so.0 soname symlink"
+            exit 1
+          fi
+          rm -rf /tmp/deb && dpkg-deb -R "$deb" /tmp/deb
+          lib="$(find /tmp/deb -type f -name librustdesk.so -print -quit)"
+          if [ -z "$lib" ] || ! grep -qF /usr/lib/rustdesk/libdrmtap.so.0 "$lib"; then
+            echo "::error::$deb was not built with the drm feature"
+            exit 1
+          fi
 
       # only x86_64 for arch since we can not find newest arm64 docker image to build
       # old arch image does not make sense for arch since it is "arch" which always update to date
@@ -810,6 +906,8 @@ jobs:
           path: ./output/${{ env.filename }}-${{ matrix.job.arch }}.deb
 
   build-rustdesk-linux-drm:
+    # Newer releases include DRM capture in the standard package.
+    if: ${{ startsWith(inputs.version, '1.4.') || contains(fromJSON('["1.5.0","1.5.1","1.5.2","1.5.3"]'), inputs.version) }}
     needs: [generate-bridge-linux, setup]
     name: build rustdesk linux drm x86_64
     runs-on: ubuntu-22.04
