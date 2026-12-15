@@ -245,6 +245,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Patch failed for $patch" }
           }
 
+      - name: Apply Windows Host tray-only connection manager
+        if: env.VERSION == '1.5.4' && contains(env.rdgen_update_base, '/updates/host/')
+        shell: pwsh
+        run: |
+          git apply --check "$env:RUNNER_TEMP/windows_host_cm.patch"
+          if ($LASTEXITCODE -ne 0) { throw 'Host CM patch check failed' }
+          git apply "$env:RUNNER_TEMP/windows_host_cm.patch"
+          if ($LASTEXITCODE -ne 0) { throw 'Host CM patch failed' }
+
       - name: Configure RDGen signed Windows updates
         if: env.rdgen_update_base != ''
         shell: pwsh
