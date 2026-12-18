@@ -1,0 +1,307 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -390,6 +390,17 @@
+             || crate::get_webrtc_enabled())
+ }
+ 
++fn lan_address(ip: std::net::IpAddr) -> bool {
++    match ip {
++        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
++        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
++            Some(v4) => lan_address(v4.into()),
++            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
++                || (v6.segments()[0] & 0xffc0) == 0xfe80,
++        },
++    }
++}
++
+ impl Client {
+     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
+ 
+@@ -468,7 +479,11 @@
+                     true,
+                     None,
+                     None,
+-                    "TCP",
++                    match peer.parse::<std::net::IpAddr>() {
++                        Ok(ip) if lan_address(ip) => "TCP/LAN",
++                        Ok(_) => "TCP",
++                        Err(_) => "TCP/IP",
++                    },
+                 ),
+                 (0, "".to_owned()),
+                 false,
+@@ -482,7 +497,7 @@
+                     true,
+                     None,
+                     None,
+-                    "TCP",
++                    "TCP/IP",
+                 ),
+                 (0, "".to_owned()),
+                 false,
+@@ -1089,7 +1104,7 @@
+                                 let connection = match lan {
+                                     Ok((conn, pk)) => {
+                                         log::info!("WS LAN TCP handshake succeeded for {}", peer);
+-                                        (conn, true, pk, None, "TCP")
++                                        (conn, true, pk, None, "TCP/LAN")
+                                     }
+                                     Err(err) => {
+                                         log::warn!("WS LAN TCP failed: {}", err);
+@@ -1575,7 +1590,12 @@
+             direct_futures.push(
+                 async move {
+                     let conn = fut.await?;
+-                    Ok((conn, None, "TCP", true))
++                    let transport = if is_local || lan_address(peer.ip()) {
++                        "TCP/LAN"
++                    } else {
++                        "TCP"
++                    };
++                    Ok((conn, None, transport, true))
+                 }
+                 .boxed(),
+             );
+@@ -2952,6 +2972,8 @@
+ #[derive(Default)]
+ pub struct LoginConfigHandler {
+     hide_host_cursor: bool,
++    // An in-session toggle must not change the next connection or the peer file.
++    session_quality_monitor: config::ShowQualityMonitor,
+     id: String,
+     pub conn_type: ConnType,
+     pub is_terminal_admin: bool,
+@@ -3338,6 +3360,10 @@
+     // `toggle_option()` is only called in a session.
+     // Custom client advanced settings will not effect this function.
+     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
++        if name == "show-quality-monitor" && self.conn_type == ConnType::DEFAULT_CONN {
++            self.session_quality_monitor.v = !self.session_quality_monitor.v;
++            return None;
++        }
+         if name == "hide-host-cursor" {
+             self.hide_host_cursor = !self.hide_host_cursor;
+             return Some(Self::host_cursor_message(self.hide_host_cursor));
+@@ -3635,7 +3661,11 @@
+         } else if name == "disable-clipboard" {
+             self.config.disable_clipboard.v
+         } else if name == "show-quality-monitor" {
+-            self.config.show_quality_monitor.v
++            if self.conn_type == ConnType::DEFAULT_CONN {
++                self.session_quality_monitor.v
++            } else {
++                self.config.show_quality_monitor.v
++            }
+         } else if name == "allow_swap_key" {
+             self.config.allow_swap_key.v
+         } else if name == "view-only" {
+@@ -5722,6 +5752,12 @@
+             log::debug!("{err}");
+             anyhow!(err)
+         })?;
++    // KCP wraps a local stream, so classify the actual UDP socket first.
++    let typ = match socket.peer_addr() {
++        Ok(addr) if lan_address(addr.ip()) && typ == "IPv6" => "IPv6/LAN",
++        Ok(addr) if lan_address(addr.ip()) => "UDP/LAN",
++        _ => typ,
++    };
+     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
+         .await
+         .map_err(|err| {
+--- a/libs/hbb_common/src/webrtc.rs
++++ b/libs/hbb_common/src/webrtc.rs
+@@ -1088,6 +1088,19 @@
+         )
+     }
+ 
++    /// Use the nominated remote candidate, not the rendezvous address.
++    pub async fn nominated_route(&self) -> Option<(bool, std::net::IpAddr)> {
++        let dtls = self.pc.sctp().transport();
++        let pair = dtls.ice_transport().get_selected_candidate_pair().await?.to_string();
++        let (local, remote) = pair.split_once(" <-> ")?;
++        let relay = RTCIceCandidateType::Relay.to_string();
++        let relayed = self.relay_only || local.split_whitespace().nth(2)? == relay
++            || remote.split_whitespace().nth(2)? == relay;
++        let (host, _) = remote.split_whitespace().nth(3)?.rsplit_once(':')?;
++        let ip = host.trim_start_matches('[').trim_end_matches(']').parse().ok()?;
++        Some((relayed, ip))
++    }
++
+     /// Whether the nominated pair reaches the peer over IPv6 — `None` before one is selected.
+     /// The remote side on purpose: it is the address the peer is actually reached at, which the
+     /// rendezvous-observed address the session is otherwise identified by cannot report.
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -18,6 +18,22 @@
+ // Deadline for the parting close-reason send once the peer is presumed gone; KCP waits for send
+ // capacity with no deadline of its own.
+ const KCP_CLOSE_REASON_GONE_DEADLINE: Duration = Duration::from_millis(500);
++
++async fn connection_route(peer: &Stream, direct: bool, transport: &'static str) -> (bool, &'static str) {
++    if let Stream::WebRTC(rtc) = peer {
++        if let Some((relayed, ip)) = rtc.nominated_route().await {
++            let label = match (ip.is_ipv6(), !relayed && client::lan_address(ip)) {
++                (true, true) => "WebRTC/IPv6/LAN",
++                (false, true) => "WebRTC/LAN",
++                (true, false) => "WebRTC/IPv6",
++                (false, false) => "WebRTC",
++            };
++            return (!relayed, label);
++        }
++        return (direct, "WebRTC/unknown");
++    }
++    (direct, transport)
++}
+ // Grace after ICE reports Disconnected, which it does ~5s after it stops hearing from the peer,
+ // for ~8s in total. Disconnected is transient by design, so this waits out a Wi-Fi roam or a
+ // sleep/wake rather than acting on the first hint.
+@@ -230,13 +246,9 @@
+                 // Only WebRTC needs refining: its label names the transport that won the race,
+                 // not the family ICE ended up nominating, and it is the one path where the two
+                 // can disagree with the address the rendezvous observed.
+-                let stream_type = if peer.webrtc_remote_ipv6().await.unwrap_or(false) {
+-                    "WebRTC/IPv6"
+-                } else {
+-                    stream_type
+-                };
++                let mut route = connection_route(&peer, direct, stream_type).await;
+                 self.handler
+-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
++                    .set_connection_type(is_secured, route.0, route.1); // flutter -> connection_ready
+                 if !is_secured
+                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
+                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
+@@ -415,6 +427,13 @@
+                             } else {
+                                 Some(self.video_format.clone())
+                             };
++                            if stream_type == "WebRTC" {
++                                let current = connection_route(&peer, route.0, stream_type).await;
++                                if current != route {
++                                    route = current;
++                                    self.handler.set_connection_type(is_secured, route.0, route.1);
++                                }
++                            }
+                             self.handler.update_quality_status(QualityStatus {
+                                 speed: Some(speed),
+                                 fps,
+@@ -1793,7 +1812,11 @@
+                         // Only request hiding after login. Until the host acknowledges it,
+                         // keep normal cursor handling for older or unsupported hosts.
+                         if !self.is_connected && self.handler.is_default() {
+-                            self.handler.lc.write().unwrap().hide_host_cursor = false;
++                            {
++                                let mut lc = self.handler.lc.write().unwrap();
++                                lc.hide_host_cursor = false;
++                                lc.session_quality_monitor = Default::default();
++                            }
+                             if peer_platform == "Windows"
+                                 && !pi.displays.is_empty()
+                                 && *self.handler.server_keyboard_enabled.read().unwrap()
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -271,6 +271,7 @@
+     cachedPeerData.streamType = streamType;
+     _secure = secure;
+     _direct = direct;
++    parent.target?.qualityMonitorModel.refreshConnection();
+     try {
+       var connectionType = ConnectionTypeState.find(peerId);
+       connectionType.setSecure(secure);
+@@ -1119,6 +1120,8 @@
+     // Disable relative mouse mode before reconnecting to ensure cursor is released.
+     parent.target?.inputModel.setRelativeMouseMode(false);
+     _cancelPendingMonitorRestore();
++    _direct = null;
++    parent.target?.qualityMonitorModel.refreshConnection();
+     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
+     clearPermissions();
+     dialogManager.dismissAll();
+@@ -1468,6 +1471,7 @@
+       parent.target?.elevationModel.onPeerInfo(_pi);
+     }
+     if (connType == ConnType.defaultConn) {
++      parent.target?.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+       setViewOnly(
+           peerId,
+           bind.sessionGetToggleOptionSync(
+@@ -3929,6 +3933,21 @@
+ 
+   bool get show => _show;
+   QualityMonitorData get data => _data;
++
++  void refreshConnection() {
++    if (_show) notifyListeners();
++  }
++
++  String get connectionPath {
++    final model = parent.target?.ffiModel;
++    final direct = model?.direct;
++    if (model == null || direct == null) return '-';
++    final transport = model.cachedPeerData.streamType;
++    if (!direct) return transport.startsWith('WebRTC') ? '中继 (TURN)' : '中继';
++    if (transport.endsWith('/LAN')) return '局域网 P2P';
++    if (transport.isEmpty || transport == 'TCP/IP' || transport == 'WebRTC/unknown') return '直连 P2P';
++    return '公网 P2P';
++  }
+ 
+   // Only a WebRTC session on the web names its transport here: web has no
+   // session tab to show it on (the desktop tab's tooltip already does), and
+--- a/flutter/lib/common/widgets/overlay.dart
++++ b/flutter/lib/common/widgets/overlay.dart
+@@ -594,6 +594,12 @@
+                   child: Column(
+                     crossAxisAlignment: CrossAxisAlignment.start,
+                     children: [
++                      Center(
++                        child: Text(translate('Quality monitor'),
++                            style: const TextStyle(
++                                color: Colors.white, fontWeight: FontWeight.w600)),
++                      ),
++                      _row('连接方式', qualityMonitorModel.connectionPath),
+                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                       _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                       // let delay be 0 if fps is 0
+--- a/libs/hbb_common/src/config.rs
++++ b/libs/hbb_common/src/config.rs
+@@ -2538,6 +2538,7 @@
+             }
+             keys::OPTION_CUSTOM_IMAGE_QUALITY => self.get_num_string(key, 50.0, 10.0, 0xFFF as f64),
+             keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 30.0, 5.0, 120.0),
++            "show_quality_monitor" => self.get_string(key, "Y", vec!["N"]),
+             keys::OPTION_ENABLE_FILE_COPY_PASTE => self.get_string(key, "Y", vec!["", "N"]),
+             keys::OPTION_EDGE_SCROLL_EDGE_THICKNESS => self.get_num_string(key, 100, 20, 150),
+             keys::OPTION_TRACKPAD_SPEED => self.get_num_string(key, 100, 10, 1000),
+--- a/src/lang/cn.rs
++++ b/src/lang/cn.rs
+@@ -127,7 +127,8 @@
+         ("Optimize reaction time", "速度最优化"),
+         ("Custom", "自定义"),
+         ("Show remote cursor", "显示远程光标"),
+-        ("Show quality monitor", "显示质量监测"),
++        ("Show quality monitor", "显示质量检测"),
++        ("Quality monitor", "质量检测"),
+         ("Disable clipboard", "禁用剪贴板"),
+         ("Lock after session end", "会话结束后锁定远程电脑"),
+         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
+--- a/src/lang/tw.rs
++++ b/src/lang/tw.rs
+@@ -127,7 +127,8 @@
+         ("Optimize reaction time", "最佳化反應時間"),
+         ("Custom", "自訂"),
+         ("Show remote cursor", "顯示遠端游標"),
+-        ("Show quality monitor", "顯示品質監測"),
++        ("Show quality monitor", "显示质量检测"),
++        ("Quality monitor", "质量检测"),
+         ("Disable clipboard", "停用剪貼簿"),
+         ("Lock after session end", "工作階段結束後鎖定電腦"),
+         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
+--- a/src/ui/remote.tis
++++ b/src/ui/remote.tis
+@@ -584,4 +584,5 @@
+     function render() {
+         return <div >
++            <div>{translate('Quality monitor')}</div>
+             <div>
+                 Speed: {qualityMonitorData[0]}

@@ -183,7 +183,8 @@ jobs:
           Copy-Item -LiteralPath ./.github/patches/rdgen_inventory.rs -Destination "$env:RUNNER_TEMP/rdgen-inventory.rs"
           Copy-Item -LiteralPath ./.github/patches/windows_p2p_fallback.py -Destination "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py"
           Copy-Item -LiteralPath ./.github/patches/windows_ws_lan.py -Destination "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py"
-          Copy-Item -LiteralPath ./.github/patches/windows_relay_wss.patch, ./.github/patches/windows_host_cursor.patch, ./.github/patches/windows_quality_route.patch, ./.github/patches/windows_admin_connect.patch, ./.github/patches/windows_host_cm.patch -Destination $env:RUNNER_TEMP
+          $patchDir = if ($env:VERSION -eq '1.5.4') { './.github/patches/1.5.4' } else { './.github/patches' }
+          Copy-Item -Path "$patchDir/windows_*.patch" -Destination $env:RUNNER_TEMP
           Copy-Item -LiteralPath ./printer-adapter -Destination "$env:RUNNER_TEMP/rdgen-printer-adapter" -Recurse
           if ('${{ inputs.quiet_setup }}' -eq 'true') {
             Copy-Item -LiteralPath ./.github/patches/quiet_setup.cpp -Destination "$env:RUNNER_TEMP/rdgen-quiet-setup.cpp"
@@ -219,17 +220,17 @@ jobs:
         run: python "$env:RUNNER_TEMP/rdgen-windows-inventory.py" --root . --template "$env:RUNNER_TEMP/rdgen-inventory.rs" --origin "$env:inventoryConsole"
 
       - name: Fall back to relay if a direct handshake fails
-        if: env.VERSION == '1.5.3'
+        if: env.VERSION == '1.5.3' || env.VERSION == '1.5.4'
         shell: pwsh
         run: python "$env:RUNNER_TEMP/rdgen-windows-p2p-fallback.py" --root .
 
       - name: Prefer LAN TCP on BetterDesk WebSocket connections
-        if: env.VERSION == '1.5.3'
+        if: env.VERSION == '1.5.3' || env.VERSION == '1.5.4'
         shell: pwsh
         run: python "$env:RUNNER_TEMP/rdgen-windows-ws-lan.py" --root .
 
       - name: Apply native signaling, relay-only WSS, cursor controls and connection monitor
-        if: env.VERSION == '1.5.3'
+        if: env.VERSION == '1.5.3' || env.VERSION == '1.5.4'
         shell: pwsh
         run: |
           $patches = @('windows_relay_wss.patch', 'windows_host_cursor.patch', 'windows_quality_route.patch')
@@ -244,15 +245,6 @@ jobs:
             git apply "$env:RUNNER_TEMP/$patch"
             if ($LASTEXITCODE -ne 0) { throw "Patch failed for $patch" }
           }
-
-      - name: Apply Windows Host tray-only connection manager
-        if: env.VERSION == '1.5.4' && contains(env.rdgen_update_base, '/updates/host/')
-        shell: pwsh
-        run: |
-          git apply --check "$env:RUNNER_TEMP/windows_host_cm.patch"
-          if ($LASTEXITCODE -ne 0) { throw 'Host CM patch check failed' }
-          git apply "$env:RUNNER_TEMP/windows_host_cm.patch"
-          if ($LASTEXITCODE -ne 0) { throw 'Host CM patch failed' }
 
       - name: Configure RDGen signed Windows updates
         if: env.rdgen_update_base != ''
@@ -482,7 +474,7 @@ jobs:
                           f.write(t.replace(old, new, 1))
                       print("Successfully patched Rust printer port")
                   else:
-                      if os.environ.get("VERSION") == "1.5.3":
+                      if os.environ.get("VERSION") in ("1.5.3", "1.5.4"):
                           raise SystemExit("get_port_name() signature not matched in Rust source")
                       print("Warning: get_port_name() signature not matched in Rust source")
 
@@ -497,7 +489,7 @@ jobs:
                   pattern = r'(RD_PRINTER_PORT\s*=\s*)(?:L"[^"]*"|printerName\.c_str\(\))'
                   new_t, n = re.subn(pattern, lambda m: m.group(1) + 'L"%s"' % literal, t, count=1)
                   if n == 1:
-                      if os.environ.get("VERSION") == "1.5.3":
+                      if os.environ.get("VERSION") in ("1.5.3", "1.5.4"):
                           old = "checkDeleteLocalPort(printerName.c_str());"
                           if new_t.count(old) != 1:
                               raise SystemExit("Unexpected printer removal code")
@@ -506,7 +498,7 @@ jobs:
                           f.write(new_t)
                       print("Successfully patched MSI CustomAction printer port")
                   else:
-                      if os.environ.get("VERSION") == "1.5.3":
+                      if os.environ.get("VERSION") in ("1.5.3", "1.5.4"):
                           raise SystemExit("RD_PRINTER_PORT not matched in RemotePrinter.cpp")
                       print("Warning: RD_PRINTER_PORT not matched in RemotePrinter.cpp")
 

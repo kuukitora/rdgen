@@ -1,0 +1,282 @@
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 17dc0fc..36ac318 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -730,7 +730,11 @@
+   }
+ }
+ 
++bool get isWindowsCm => isWindows && desktopType == DesktopType.cm;
++
+ Future<void> windowOnTop(int? id) async {
++  // Automatic CM notifications must not take foreground focus.
++  if (isWindowsCm) return;
+   if (!isDesktop) {
+     return;
+   }
+diff --git a/flutter/lib/desktop/pages/server_page.dart b/flutter/lib/desktop/pages/server_page.dart
+index eeb51b6..5ae92ea 100644
+--- a/flutter/lib/desktop/pages/server_page.dart
++++ b/flutter/lib/desktop/pages/server_page.dart
+@@ -140,7 +140,10 @@
+               gFFI.chatModel.showChatPage(MessageKey(client.peerId, client.id));
+             });
+           }
+-          windowManager.setTitle(getWindowNameWithId(client.peerId));
++          // Keep the native CM title stable for the Windows tray lookup.
++          if (!isWindows) {
++            windowManager.setTitle(getWindowNameWithId(client.peerId));
++          }
+           gFFI.cmFileModel.updateCurrentClientId(client.id);
+         }
+       }
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+index 09250a8..45a9724 100644
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -306,23 +306,27 @@
+ showCmWindow({bool isStartup = false}) async {
+   if (isStartup) {
+     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
+-        size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
++        size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: !isWindowsCm);
+     await windowManager.waitUntilReadyToShow(windowOptions, null);
+     bind.mainHideDock();
+-    await Future.wait([
+-      windowManager.show(),
+-      windowManager.focus(),
+-      windowManager.setOpacity(1)
+-    ]);
+-    // ensure initial window size to be changed
+-    await windowManager.setSizeAlignment(
+-        kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
++    if (isWindowsCm) {
++      await _showPassiveCm();
++    } else {
++      await Future.wait([
++        windowManager.show(),
++        windowManager.focus(),
++        windowManager.setOpacity(1)
++      ]);
++      await windowManager.setSizeAlignment(
++          kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
++    }
+     _isCmReadyToShow = true;
+   } else if (_isCmReadyToShow) {
+     if (await windowManager.getOpacity() != 1) {
++      if (isWindowsCm) return _showPassiveCm();
+       await windowManager.setOpacity(1);
+       await windowManager.focus();
+-      await windowManager.minimize(); //needed
++      await windowManager.minimize();
+       await windowManager.setSizeAlignment(
+           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+       windowOnTop(null);
+@@ -330,6 +334,12 @@
+   }
+ }
+ 
++Future<void> _showPassiveCm() async {
++  await windowManager.setOpacity(1);
++  await const MethodChannel('org.rustdesk.rustdesk/host')
++      .invokeMethod<void>('showCmWithoutActivation');
++}
++
+ hideCmWindow({bool isStartup = false}) async {
+   if (isStartup) {
+     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
+@@ -337,14 +347,14 @@
+     windowManager.setOpacity(0);
+     await windowManager.waitUntilReadyToShow(windowOptions, null);
+     bind.mainHideDock();
+-    await windowManager.minimize();
++    if (!isWindowsCm) await windowManager.minimize();
+     await windowManager.hide();
+     _isCmReadyToShow = true;
+   } else if (_isCmReadyToShow) {
+     if (await windowManager.getOpacity() != 0) {
+       await windowManager.setOpacity(0);
+       bind.mainHideDock();
+-      await windowManager.minimize();
++      if (!isWindowsCm) await windowManager.minimize();
+       await windowManager.hide();
+     }
+   }
+@@ -412,7 +422,7 @@
+     size: size,
+     center: center,
+     backgroundColor: (isMacOS && isMainWindow) ? null : Colors.transparent,
+-    skipTaskbar: false,
++    skipTaskbar: isWindowsCm,
+     titleBarStyle: defaultTitleBarStyle,
+     alwaysOnTop: alwaysOnTop,
+   );
+diff --git a/flutter/lib/models/chat_model.dart b/flutter/lib/models/chat_model.dart
+index 1f0baf1..a6d0609 100644
+--- a/flutter/lib/models/chat_model.dart
++++ b/flutter/lib/models/chat_model.dart
+@@ -325,7 +325,7 @@
+     if (_isShowCMSidePage) {
+       _isShowCMSidePage = !_isShowCMSidePage;
+       notifyListeners();
+-      await windowManager.show();
++      if (!isWindowsCm) await windowManager.show();
+       if (isWindows) {
+         await setWindowsCmWindowBounds(kConnectionManagerWindowSizeClosedChat);
+       } else {
+@@ -341,7 +341,7 @@
+         client.unreadChatMessageCount.value = 0;
+       }
+       requestChatInputFocus();
+-      await windowManager.show();
++      if (!isWindowsCm) await windowManager.show();
+       if (isWindows) {
+         await setWindowsCmWindowBounds(kConnectionManagerWindowSizeOpenChat);
+       } else {
+diff --git a/flutter/lib/models/server_model.dart b/flutter/lib/models/server_model.dart
+index 384962a..d2ff3c3 100644
+--- a/flutter/lib/models/server_model.dart
++++ b/flutter/lib/models/server_model.dart
+@@ -589,7 +589,8 @@
+       if (!hideCm) windowOnTop(null);
+     });
+     // Only do the hidden task when on Desktop.
+-    if (client.authorized && isDesktop) {
++    // Do not minimize a hidden or locally opened Windows connection manager.
++    if (client.authorized && isDesktop && !isWindowsCm) {
+       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
+         if (!hideCm) windowManager.minimize();
+         cmHiddenTimer = null;
+diff --git a/flutter/windows/runner/flutter_window.cpp b/flutter/windows/runner/flutter_window.cpp
+index e6617f3..295d2bf 100644
+--- a/flutter/windows/runner/flutter_window.cpp
++++ b/flutter/windows/runner/flutter_window.cpp
+@@ -75,9 +75,11 @@
+   LONG width = rect.right - rect.left;
+   LONG height = rect.bottom - rect.top;
+   SetWindowPos(child, nullptr, 0, 0, 0, height,
+-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
++               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE |
++                   SWP_NOACTIVATE | SWP_FRAMECHANGED);
+   SetWindowPos(child, nullptr, 0, 0, width, height,
+-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_FRAMECHANGED);
++               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE |
++                   SWP_NOACTIVATE | SWP_FRAMECHANGED);
+ }
+ 
+ }  // namespace
+@@ -110,7 +112,15 @@
+     &flutter::StandardMethodCodec::GetInstance());
+ 
+   channel.SetMethodCallHandler(
+-    [](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
++    [this](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
++      if (call.method_name() == "showCmWithoutActivation") {
++        HWND window = GetHandle();
++        if (!IsWindowVisible(window)) {
++          ShowWindow(window, SW_SHOWNOACTIVATE);
++        }
++        result->Success();
++        return;
++      }
+       if (call.method_name() == "bumpMouse") {
+         auto arguments = call.arguments();
+ 
+diff --git a/flutter/windows/runner/win32_window.cpp b/flutter/windows/runner/win32_window.cpp
+index 606ef0a..d9172be 100644
+--- a/flutter/windows/runner/win32_window.cpp
++++ b/flutter/windows/runner/win32_window.cpp
+@@ -172,7 +172,9 @@
+   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+   double scale_factor = dpi / 96.0;
+ 
+-  HWND window = CreateWindow(
++  // Only the connection manager starts in passive notification mode.
++  is_cm_ = !showOnTaskBar;
++  HWND window = CreateWindowEx(is_cm_ ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0,
+       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+       Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
+       Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+@@ -230,8 +232,20 @@
+     auto that = static_cast<Win32Window*>(window_struct->lpCreateParams);
+     EnableFullDpiSupportIfAvailable(window);
+     that->window_handle_ = window;
+-    trySetWindowForeground(window);
++    if (!that->is_cm_) {
++      trySetWindowForeground(window);
++    }
+   } else if (Win32Window* that = GetThisFromHandle(window)) {
++    // window_manager resizes and changes topmost status without SWP_NOACTIVATE.
++    // Apply it before Flutter plugins process the position change.
++    if (that->is_cm_ && message == WM_WINDOWPOSCHANGING) {
++      reinterpret_cast<WINDOWPOS*>(lparam)->flags |= SWP_NOACTIVATE;
++    }
++    if (that->is_cm_ && message == WM_SHOWWINDOW && !wparam) {
++      // A tray click enables interaction only until the CM is hidden.
++      const LONG style = GetWindowLongW(window, GWL_EXSTYLE);
++      SetWindowLongW(window, GWL_EXSTYLE, style | WS_EX_NOACTIVATE);
++    }
+     return that->MessageHandler(window, message, wparam, lparam);
+   }
+ 
+@@ -273,7 +287,7 @@
+     }
+ 
+     case WM_ACTIVATE:
+-      if (child_content_ != nullptr) {
++      if (child_content_ != nullptr && (!is_cm_ || LOWORD(wparam) != WA_INACTIVE)) {
+         SetFocus(child_content_);
+       }
+       return 0;
+@@ -307,7 +321,9 @@
+   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
+              frame.bottom - frame.top, true);
+ 
+-  SetFocus(child_content_);
++  if (!is_cm_) {
++    SetFocus(child_content_);
++  }
+ }
+ 
+ RECT Win32Window::GetClientArea() {
+diff --git a/flutter/windows/runner/win32_window.h b/flutter/windows/runner/win32_window.h
+index 94a7bcd..98a5858 100644
+--- a/flutter/windows/runner/win32_window.h
++++ b/flutter/windows/runner/win32_window.h
+@@ -87,6 +87,7 @@
+   // Retrieves a class instance pointer for |window|
+   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
+ 
++  bool is_cm_ = false;
+   bool quit_on_close_ = false;
+ 
+   // window handle for top level window.
+diff --git a/src/tray.rs b/src/tray.rs
+index 50e2de0..eab8f2e 100644
+--- a/src/tray.rs
++++ b/src/tray.rs
+@@ -112,6 +112,24 @@
+         crate::platform::macos::handle_application_should_open_untitled_file();
+         #[cfg(target_os = "windows")]
+         {
++            // A local click opens the active CM. Otherwise open the main UI.
++            use winapi::um::winuser::{
++                FindWindowW, GetWindowLongW, SetForegroundWindow, SetWindowLongW, ShowWindow,
++                GWL_EXSTYLE, SW_RESTORE, WS_EX_NOACTIVATE,
++            };
++            let class: Vec<u16> = "FLUTTER_RUNNER_WIN32_WINDOW".encode_utf16().chain(Some(0)).collect();
++            let title: Vec<u16> = format!("{} - Connection Manager", crate::get_app_name())
++                .encode_utf16().chain(Some(0)).collect();
++            unsafe {
++                let cm = FindWindowW(class.as_ptr(), title.as_ptr());
++                if !cm.is_null() {
++                    let style = GetWindowLongW(cm, GWL_EXSTYLE);
++                    SetWindowLongW(cm, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE as i32));
++                    ShowWindow(cm, SW_RESTORE);
++                    SetForegroundWindow(cm);
++                    return;
++                }
++            }
+             // Do not use "start uni link" way, it may not work on some Windows, and pop out error
+             // dialog, I found on one user's desktop, but no idea why, Windows is shit.
+             // Use `run_me` instead.
